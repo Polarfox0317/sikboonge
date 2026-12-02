@@ -62,6 +62,8 @@ import io.github.polarfox0317.sikboonge.ui.shell.ReleaseNotesBody
 import io.github.polarfox0317.sikboonge.ui.shell.releaseNotes
 import io.github.polarfox0317.sikboonge.ui.state.AppActions
 import io.github.polarfox0317.sikboonge.ui.state.AppUiState
+import io.github.polarfox0317.sikboonge.ui.state.PlaylistStartMode
+import io.github.polarfox0317.sikboonge.ui.state.PlaylistMissingItemPolicy
 import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
 import io.github.polarfox0317.sikboonge.update.UpdateController
@@ -172,6 +174,50 @@ internal fun SettingsScreen(
                             )
                             Text(label, modifier = Modifier.padding(start = AppDimens.itemSpacing),
                                 style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        SectionCard(
+            title = { Text("재생목록") },
+            body = {
+                Text("재생목록을 시작할 때와 원본 항목을 사용할 수 없을 때의 동작을 정해요.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("재생 시작", style = MaterialTheme.typography.titleSmall)
+                Column(Modifier.selectableGroup()) {
+                    listOf(
+                        PlaylistStartMode.Restart to "처음부터",
+                        PlaylistStartMode.ResumeLast to "마지막 위치부터",
+                    ).forEach { (mode, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .selectable(selected = state.playlistStartMode == mode,
+                                    onClick = { actions.onPlaylistStartModeChanged(mode) }, role = Role.RadioButton)
+                                .testTag("settingsPlaylistStart_${mode.name}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = state.playlistStartMode == mode, onClick = null)
+                            Text(label, modifier = Modifier.padding(start = AppDimens.itemSpacing), style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+                Text("사용할 수 없는 항목", style = MaterialTheme.typography.titleSmall)
+                Column(Modifier.selectableGroup()) {
+                    listOf(
+                        PlaylistMissingItemPolicy.KeepUnavailable to "목록에 유지",
+                        PlaylistMissingItemPolicy.Remove to "목록에서도 제거",
+                    ).forEach { (policy, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .selectable(selected = state.playlistMissingItemPolicy == policy,
+                                    onClick = { actions.onPlaylistMissingItemPolicyChanged(policy) }, role = Role.RadioButton)
+                                .testTag("settingsPlaylistMissing_${policy.name}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = state.playlistMissingItemPolicy == policy, onClick = null)
+                            Text(label, modifier = Modifier.padding(start = AppDimens.itemSpacing), style = MaterialTheme.typography.bodyLarge)
                         }
                     }
                 }

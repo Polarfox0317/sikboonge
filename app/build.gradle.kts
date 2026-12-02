@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.polarfox0317.sikboonge"
         minSdk = 26
         targetSdk = 37
-        versionCode = 155
-        versionName = "1.1.4"
+        versionCode = 159
+        versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }

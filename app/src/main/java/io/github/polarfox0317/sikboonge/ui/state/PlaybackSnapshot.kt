@@ -140,6 +140,10 @@ internal data class QueueRow(
     val artworkBase64: String = "",
     /** The occurrence this saved row is; two rows of one media have different values. */
     val entryId: String = "",
+    val libraryId: String? = null,
+    val botScopeId: String? = null,
+    val originPlaylistId: String? = null,
+    val originEntryId: String? = null,
 )
 
 /** Everything a process restore needs from one saved snapshot. */
@@ -180,7 +184,13 @@ internal fun resolveRestoreQueue(
     live: (QueueRow) -> QueueItemUi?,
 ): List<RestoredRow> = rows.map { row ->
     // The live owner describes the media, not the occurrence; the saved id is this row's identity.
-    live(row)?.let { RestoredRow.Live(it.copy(entryId = row.entryId)) } ?: RestoredRow.Pending(row)
+    live(row)?.let { item -> RestoredRow.Live(item.copy(
+        entryId = row.entryId,
+        libraryId = row.libraryId ?: item.libraryId,
+        botScopeId = row.botScopeId ?: item.botScopeId,
+        originPlaylistId = row.originPlaylistId ?: item.originPlaylistId,
+        originEntryId = row.originEntryId ?: item.originEntryId,
+    )) } ?: RestoredRow.Pending(row)
 }
 
 /** Saved rows rendered as queue entries; pending rows keep their descriptor until resolved. */
@@ -195,6 +205,10 @@ internal fun restoredRowItem(row: QueueRow): QueueItemUi = QueueItemUi(
     botMessageId = row.botMessageId,
     botChatId = row.botChatId,
     botFileId = row.botFileId,
+    libraryId = row.libraryId,
+    botScopeId = row.botScopeId,
+    originPlaylistId = row.originPlaylistId,
+    originEntryId = row.originEntryId,
 )
 
 internal fun List<RestoredRow>.toQueueEntries(): List<QueueItemUi> = mapNotNull { row ->

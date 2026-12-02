@@ -72,12 +72,25 @@ internal object BotVideoThumbnailData {
         require(target.parentFile == canonicalDir)
         try {
             target.writeBytes(bytes)
+            enforceCacheBudget(canonicalDir, target)
             target.absolutePath
         } catch (error: Exception) {
             target.delete()
             throw error
         }
     }.getOrNull()
+
+    /** Keep the private thumbnail cache bounded independently of catalog row retention. */
+    private fun enforceCacheBudget(directory: File, newest: File) {
+        val files = directory.listFiles()?.filter { it.isFile && it.canonicalFile.parentFile == directory } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_CACHE_BYTES) return
+        files.asSequence().filter { it != newest }.sortedBy { it.lastModified() }.forEach { file ->
+            if (total <= MAX_CACHE_BYTES) return@forEach
+            val size = file.length()
+            if (file.delete()) total -= size
+        }
+    }
 
     fun decodeSampled(bytes: ByteArray): Bitmap? {
         if (bytes.size > MAX_BYTES || !hasSafeBounds(bytes)) return null
@@ -104,6 +117,8 @@ internal object BotVideoThumbnailData {
         return options.outWidth in 1..MAX_EDGE && options.outHeight in 1..MAX_EDGE &&
             options.outWidth.toLong() * options.outHeight <= MAX_PIXELS
     }
+
+    private const val MAX_CACHE_BYTES = 64L * 1024L * 1024L
 }
 
 internal object BotThumbnailPolicy {

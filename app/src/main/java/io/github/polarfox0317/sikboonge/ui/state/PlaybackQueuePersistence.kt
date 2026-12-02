@@ -30,8 +30,8 @@ internal data class PlaybackQueueSnapshot(
 )
 
 internal object PlaybackQueueSnapshotCodec {
-    /** The version this writer emits; version 1 checkpoints are still readable. */
-    private const val FORMAT_VERSION = 2
+    /** The version this writer emits; versions 1 and 2 checkpoints remain readable. */
+    private const val FORMAT_VERSION = 3
     private const val LEGACY_FORMAT_VERSION = 1
     private const val MAX_ROWS = 10_000
 
@@ -51,6 +51,10 @@ internal object PlaybackQueueSnapshotCodec {
                     output.writeLong(row.botChatId ?: -1L)
                     output.writeInt(row.botFileId ?: -1)
                     output.writeNullableString(row.artworkPath)
+                    output.writeNullableString(row.libraryId)
+                    output.writeNullableString(row.botScopeId)
+                    output.writeNullableString(row.originPlaylistId)
+                    output.writeNullableString(row.originEntryId)
                 }
                 output.writeNullableString(snapshot.currentKey)
                 output.writeNullableString(snapshot.resumeKey)
@@ -72,7 +76,7 @@ internal object PlaybackQueueSnapshotCodec {
         val bytes = Base64.getUrlDecoder().decode(encoded)
         DataInputStream(ByteArrayInputStream(bytes)).use { input ->
             val version = input.readInt()
-            require(version == FORMAT_VERSION || version == LEGACY_FORMAT_VERSION)
+            require(version in LEGACY_FORMAT_VERSION..FORMAT_VERSION)
             val count = input.readInt()
             require(count in 0..MAX_ROWS)
             val rows = List(count) { index ->
@@ -94,6 +98,10 @@ internal object PlaybackQueueSnapshotCodec {
                     botChatId = input.readLong().takeIf { it >= 0L },
                     botFileId = input.readInt().takeIf { it >= 0 },
                     artworkPath = input.readNullableString(),
+                    libraryId = if (version >= 3) input.readNullableString() else null,
+                    botScopeId = if (version >= 3) input.readNullableString() else null,
+                    originPlaylistId = if (version >= 3) input.readNullableString() else null,
+                    originEntryId = if (version >= 3) input.readNullableString() else null,
                 )
             }
             val currentKey = input.readNullableString()

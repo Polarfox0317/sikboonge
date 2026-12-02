@@ -13,6 +13,8 @@ data class BotUiState(
     val pairingUrl: String? = null,
     val paired: Boolean = false,
     val videos: List<BotVideo> = emptyList(),
+    val catalogHasMore: Boolean = false,
+    val catalogLoading: Boolean = false,
     val error: String? = null,
     val needsReconnect: Boolean = false,
     val receiveDiagnostic: String = "새 메시지 업데이트를 기다리는 중",

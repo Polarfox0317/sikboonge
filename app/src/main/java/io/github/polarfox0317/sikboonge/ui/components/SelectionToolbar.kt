@@ -29,6 +29,8 @@ internal fun SelectionToolbar(
     onToggleAll: () -> Unit,
     onDelete: () -> Unit,
     onClose: () -> Unit,
+    onAddToPlaylist: (() -> Unit)? = null,
+    deleteLabel: String = "삭제",
     modifier: Modifier = Modifier,
 ) {
     HorizontalFloatingToolbar(
@@ -48,11 +50,22 @@ internal fun SelectionToolbar(
         TextButton(onClick = onToggleAll, modifier = Modifier.testTag("selectAllVisible")) {
             Text(if (allSelected) "선택 해제" else "전체 선택")
         }
+        if (onAddToPlaylist != null) {
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(),
+                tooltip = { PlainTooltip { Text("재생목록에 추가") } },
+                state = rememberTooltipState(),
+            ) {
+                IconButton(onClick = onAddToPlaylist, enabled = selectedCount > 0, modifier = Modifier.testTag("addSelectionToPlaylist")) {
+                    Icon(painterResource(R.drawable.ic_playlist_add), contentDescription = "재생목록에 추가")
+                }
+            }
+        }
         TextButton(
             onClick = onDelete,
             enabled = selectedCount > 0,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             modifier = Modifier.testTag("deleteSelection"),
-        ) { Text("삭제") }
+        ) { Text(deleteLabel) }
     }
 }

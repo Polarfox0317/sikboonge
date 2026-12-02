@@ -6,11 +6,16 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
+import io.github.polarfox0317.sikboonge.ui.player.canUsePlayerTransport
+import io.github.polarfox0317.sikboonge.ui.state.AppUiState
+import io.github.polarfox0317.sikboonge.ui.state.QueueItemUi
 import java.io.File
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,8 +30,19 @@ import org.junit.runner.RunWith
 class ServiceDetachedResumeTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
+    private var createdService: StreamingAudioService? = null
+
+    @Before fun captureService() {
+        instrumentation.runOnMainSync {
+            StreamPlayback.stop()
+            context.stopService(Intent(context, StreamingAudioService::class.java))
+        }
+        StreamingTestHooks.onServiceCreated = { createdService = it }
+    }
 
     @After fun cleanup() {
+        StreamingTestHooks.onServiceCreated = null
+        createdService = null
         instrumentation.runOnMainSync { StreamPlayback.stop() }
         Thread.sleep(300)
     }
@@ -46,8 +62,13 @@ class ServiceDetachedResumeTest {
             val stoppedAt = StreamPlayback.state.value.positionMs
             assertTrue("Paused position was not recorded: $stoppedAt", stoppedAt >= 12_000L)
 
-            // End the service without a user close, as the system may do in the background.
-            instrumentation.runOnMainSync { context.stopService(Intent(context, StreamingAudioService::class.java)) }
+            // Exercise the exact teardown routine called by onDestroy. MediaSession bindings can
+            // delay stopService, and manually calling Android's lifecycle callback twice is invalid.
+            // This is deterministic shutdown-path verification, not an actual OS reclamation test.
+            instrumentation.runOnMainSync {
+                requireNotNull(createdService).releaseForServiceShutdown()
+                context.stopService(Intent(context, StreamingAudioService::class.java))
+            }
             val detached = await("Service end did not mark the session resumable") {
                 StreamPlayback.state.value.serviceDetached
             }
@@ -55,8 +76,41 @@ class ServiceDetachedResumeTest {
             assertEquals(stoppedAt, StreamPlayback.state.value.positionMs)
             assertTrue(isSeparatedPaused(detached))
 
+            /*
+             * A paused session whose service ended is presented, not served. The player must show the
+             * paused item with a working transport instead of a loading spinner that can never finish.
+             * This goes through the real UI projection and transport rule the composed player uses, so
+             * a detached state that merely carries a position is not enough.
+             */
+            val row = QueueItemUi(
+                key = "local:${fixture.absolutePath}",
+                title = fixture.name,
+                sourceKind = PlaybackSource.LOCAL_AUDIO,
+                localAudioPath = fixture.absolutePath,
+            )
+            val ui = AppUiState(
+                stream = detached,
+                queue = listOf(row),
+                pausedDisplay = detached,
+                pausedEntryIndex = 0,
+            )
+            assertTrue("Detached session was not recognized as a separated pause: $detached", ui.playerVisible)
+            val shown = ui.playerDisplayStream
+            assertTrue("Player kept the detached session unready, so it renders loading instead of the paused item: $shown", shown.ready)
+            assertFalse("Player stayed in a resolving/buffering loading state: $shown", shown.resolving || shown.buffering)
+            assertFalse("Detached presentation must not look like active playback: $shown", shown.playing)
+            assertNull("Detached presentation must not carry an error: $shown", shown.error)
+            assertTrue("Transport stays disabled on the detached paused player: $shown", canUsePlayerTransport(shown))
+            // The widget enables its transport from the state it is composed with.
+            assertTrue("Expanded player transport would be disabled: $shown", canUsePlayerTransport(ui.copy(stream = shown).stream))
+
             // A user resume rebuilds the same item and starts where it stopped.
-            instrumentation.runOnMainSync { StreamPlayback.resume() }
+            instrumentation.runOnMainSync {
+                StreamPlayback.resumeRestored(context, StreamingAudioService.ResumeSpec(
+                    positionMs = stoppedAt, localAudioPath = fixture.absolutePath,
+                    mime = "audio/wav", title = fixture.name,
+                ), detached.copy(resolving = true, ready = false, serviceDetached = false))
+            }
             await("Resume did not start the detached item") {
                 StreamPlayback.state.value.playing && !StreamPlayback.state.value.serviceDetached
             }

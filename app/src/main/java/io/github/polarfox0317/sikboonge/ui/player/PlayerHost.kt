@@ -3,7 +3,6 @@ package io.github.polarfox0317.sikboonge.ui.player
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -21,13 +20,11 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.polarfox0317.sikboonge.PlayerArtwork
 import io.github.polarfox0317.sikboonge.R
@@ -40,6 +37,7 @@ import io.github.polarfox0317.sikboonge.ui.state.AppUiState
 import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
 import java.io.File
+import kotlinx.coroutines.delay
 
 // app choice: only genuinely low windows (landscape phones) scroll the artwork/title section.
 private val CompactPlayerHeight = 480.dp
@@ -57,6 +55,33 @@ private val MiniPlayerExtraHeight = 8.dp
 private val MiniPlayerHeight = MiniArtworkSize + AppDimens.itemSpacing * 2 + MiniPlayerExtraHeight
 // app choice: align the shared artwork after the standard accessible header action.
 private val PlayerHeaderHeight = 48.dp
+private const val WAVE_PLAYBACK_INTENT_TIMEOUT_MS = 1_000L
+
+internal data class PendingWavePlaybackIntent(
+    val sourceIdentity: String,
+    val requestedPlaying: Boolean,
+    val startingPlaying: Boolean,
+    val revision: Int,
+)
+
+internal fun resolveWavePlaybackPresentation(
+    stream: StreamingState,
+    sourceIdentity: String,
+    intent: PendingWavePlaybackIntent?,
+): Boolean = intent
+    ?.takeIf {
+        it.sourceIdentity == sourceIdentity && stream.source != PlaybackSource.NONE && stream.ready &&
+            stream.error == null && !stream.buffering && !stream.resolving && !stream.ended
+    }
+    ?.requestedPlaying ?: stream.playing
+
+internal fun shouldClearWavePlaybackIntent(
+    stream: StreamingState,
+    sourceIdentity: String,
+    intent: PendingWavePlaybackIntent,
+): Boolean = intent.sourceIdentity != sourceIdentity || stream.source == PlaybackSource.NONE ||
+    stream.error != null || !stream.ready || stream.buffering || stream.resolving || stream.ended ||
+    (intent.requestedPlaying != intent.startingPlaying && stream.playing == intent.requestedPlaying)
 
 /** The controller owns this preference; gestures and the shared visual transition stay here. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -76,9 +101,45 @@ internal fun PlayerHost(
         return
     }
     val displayStream = state.playerDisplayStream
-    // One shared wave for the expanded seek bar and the mini line, so switching between them never
-    // restarts the motion. It follows the authoritative playback state, including remote pauses.
-    val waveMotion = rememberPlayerWaveMotion(state.stream.playing)
+    val waveSourceIdentity = remember(stream.source, stream.localAudioPath, stream.botFileId, stream.serviceGeneration) {
+        playerWaveSourceIdentity(stream)
+    }
+    var pendingWaveIntent by remember(waveSourceIdentity) { mutableStateOf<PendingWavePlaybackIntent?>(null) }
+    var waveIntentRevision by remember { mutableIntStateOf(0) }
+    val wavePlayingPresentation = resolveWavePlaybackPresentation(stream, waveSourceIdentity, pendingWaveIntent)
+    val waveActive = wavePlayingPresentation && stream.ready && !stream.buffering &&
+        !stream.resolving && !stream.ended && stream.error == null
+    LaunchedEffect(
+        stream.source,
+        stream.localAudioPath,
+        stream.botFileId,
+        stream.serviceGeneration,
+        stream.playing,
+        stream.ready,
+        stream.buffering,
+        stream.resolving,
+        stream.ended,
+        stream.error,
+        waveSourceIdentity,
+        pendingWaveIntent,
+    ) {
+        val intent = pendingWaveIntent ?: return@LaunchedEffect
+        if (shouldClearWavePlaybackIntent(stream, waveSourceIdentity, intent)) {
+            pendingWaveIntent = null
+            return@LaunchedEffect
+        }
+        delay(WAVE_PLAYBACK_INTENT_TIMEOUT_MS)
+        if (pendingWaveIntent?.revision == intent.revision) pendingWaveIntent = null
+    }
+    val onWavePlayingRequested: (Boolean) -> Unit = { requestedPlaying ->
+        waveIntentRevision += 1
+        pendingWaveIntent = PendingWavePlaybackIntent(
+            sourceIdentity = waveSourceIdentity,
+            requestedPlaying = requestedPlaying,
+            startingPlaying = stream.playing,
+            revision = waveIntentRevision,
+        )
+    }
     val timelineBounds = remember { mutableStateOf<Rect?>(null) }
     val collapseBounds = remember { mutableStateOf<Rect?>(null) }
     val collapseScrollBounds = remember { mutableStateOf<Rect?>(null) }
@@ -201,9 +262,14 @@ internal fun PlayerHost(
                     )) {
                         if (expanded) {
                             ExpandedPlayer(
-                                state.copy(stream = displayStream), actions, waveMotion, compact,
-                                if (compact) CompactArtworkSize else ExpandedArtworkSize.coerceAtMost(expandedArtworkMaxWidth),
-                                timelineBounds,
+                                state = state.copy(stream = displayStream),
+                                actions = actions,
+                                compact = compact,
+                                wavePlayingPresentation = wavePlayingPresentation,
+                                onWavePlayingRequested = onWavePlayingRequested,
+                                waveActive = waveActive,
+                                artworkSize = if (compact) CompactArtworkSize else ExpandedArtworkSize.coerceAtMost(expandedArtworkMaxWidth),
+                                timelineBounds = timelineBounds,
                                 collapseBounds = collapseBounds,
                                 collapseScrollBounds = collapseScrollBounds,
                                 titleScrollState = titleScrollState,
@@ -213,7 +279,13 @@ internal fun PlayerHost(
                                 isPreview = state.playerPreview != null,
                             )
                         } else {
-                            MiniPlayer(displayStream, actions, waveMotion)
+                            MiniPlayer(
+                                displayStream,
+                                actions,
+                                wavePlayingPresentation,
+                                onWavePlayingRequested,
+                                waveActive,
+                            )
                         }
                     }
                 }
@@ -262,7 +334,14 @@ internal fun PlayerHost(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun MiniPlayer(stream: StreamingState, actions: AppActions, motion: PlayerWaveMotion, modifier: Modifier = Modifier) {
+private fun MiniPlayer(
+    stream: StreamingState,
+    actions: AppActions,
+    wavePlayingPresentation: Boolean,
+    onWavePlayingRequested: (Boolean) -> Unit,
+    waveActive: Boolean,
+    modifier: Modifier = Modifier,
+) {
     val empty = stream.source == PlaybackSource.NONE
     Column(modifier.fillMaxSize()) {
         Row(
@@ -290,37 +369,25 @@ private fun MiniPlayer(stream: StreamingState, actions: AppActions, motion: Play
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
-            PlayerTransport(stream, actions, large = false)
-            PlayerIconAction("재생목록", R.drawable.ic_media_queue, actions::onShowQueue,
+            PlayerTransport(
+                stream = stream,
+                actions = actions,
+                large = false,
+                wavePlayingPresentation = wavePlayingPresentation,
+                onWavePlayingRequested = onWavePlayingRequested,
+            )
+            PlayerIconAction("재생 대기열", R.drawable.ic_media_queue, actions::onShowQueue,
                 modifier = Modifier.testTag("streamMiniQueue"))
         }
         Box(Modifier.fillMaxWidth().padding(horizontal = AppDimens.itemSpacing)
             .padding(bottom = MiniPlayerProgressBottomPadding).height(MiniPlayerProgressHeight)
             .clearAndSetSemantics { }) {
             if (stream.ready && stream.durationMs > 0L) {
-                // The same shared wave as the expanded seek bar, on the official wave envelope
-                // height. The slot is a fixed height in both states, so pausing never reflows it.
-                val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-                val active = MaterialTheme.colorScheme.primary
-                val track = MaterialTheme.colorScheme.surfaceVariant
-                val geometry = rememberPlayerWaveGeometry()
-                // Resolved in the composable: dp -> px needs the density scope, not the draw scope.
-                val trackGapPx = with(LocalDensity.current) { geometry.trackGap.toPx() }
-                Canvas(Modifier.fillMaxSize().clearAndSetSemantics { }) {
-                    // Read inside the draw lambda so animation frames only dirty drawing instead of
-                    // recomposing the whole mini player.
-                    drawPlaybackWave(
-                        progressFraction = playerPosition(stream).toFloat() / stream.durationMs.toFloat(),
-                        phase = motion.phase,
-                        amplitude = motion.amplitude.value,
-                        localScale = 1f,
-                        geometry = geometry,
-                        color = active,
-                        trackColor = track,
-                        rtl = rtl,
-                        trackGap = trackGapPx,
-                    )
-                }
+                PlayerWavyProgressIndicator(
+                    progress = { playerPosition(stream).toFloat() / stream.durationMs.toFloat() },
+                    waveActive = waveActive,
+                    modifier = Modifier.fillMaxSize().clearAndSetSemantics { },
+                )
             }
         }
     }
@@ -331,8 +398,10 @@ private fun MiniPlayer(stream: StreamingState, actions: AppActions, motion: Play
 private fun ExpandedPlayer(
     state: AppUiState,
     actions: AppActions,
-    motion: PlayerWaveMotion,
     compact: Boolean,
+    wavePlayingPresentation: Boolean,
+    onWavePlayingRequested: (Boolean) -> Unit,
+    waveActive: Boolean,
     artworkSize: Dp,
     timelineBounds: MutableState<Rect?>,
     collapseBounds: MutableState<Rect?>,
@@ -432,12 +501,17 @@ private fun ExpandedPlayer(
             }
         }
         // Keep seek and transport outside the scrollable artwork/title section in low windows.
-        if (stream.error == null && stream.ready) PlayerTimeline(stream, actions, motion, timelineBounds)
+        if (stream.error == null && stream.ready) PlayerTimeline(stream, actions, timelineBounds, waveActive)
         if (!empty && stream.error == null && (stream.resolving || stream.buffering || !stream.ready)) {
             LoadingIndicator(modifier = Modifier.align(Alignment.CenterHorizontally)
                 .size(LoadingIndicatorDefaults.IndicatorSize).testTag("streamProgress"))
         }
-        if (!empty && stream.error == null) PlayerTransportGroup(state, actions)
+        if (!empty && stream.error == null) PlayerTransportGroup(
+            state,
+            actions,
+            wavePlayingPresentation = wavePlayingPresentation,
+            onWavePlayingRequested = onWavePlayingRequested,
+        )
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.Center,
@@ -453,7 +527,7 @@ private fun ExpandedPlayer(
             }
             if (!empty && !isPreview) PlayerIconAction("다른 앱으로 재생", R.drawable.ic_media_external, actions::onExternalPlayStream,
                 modifier = Modifier.testTag("streamExternalPlay"))
-            PlayerIconAction("재생목록", R.drawable.ic_media_queue, actions::onShowQueue,
+            PlayerIconAction("재생 대기열", R.drawable.ic_media_queue, actions::onShowQueue,
                 modifier = Modifier.testTag("streamQueue"))
         }
         if (!saveProgressText.isNullOrBlank()) Text(
@@ -470,8 +544,8 @@ private fun ExpandedPlayer(
 private fun PlayerTimeline(
     stream: StreamingState,
     actions: AppActions,
-    motion: PlayerWaveMotion,
     timelineBounds: MutableState<Rect?>,
+    waveActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val duration = stream.durationMs.coerceAtLeast(0L)
@@ -498,9 +572,10 @@ private fun PlayerTimeline(
                 enabled = !stream.resolving,
                 modifier = Modifier.fillMaxWidth().testTag("streamSeek"),
                 track = { sliderState ->
-                    // The wave follows the shared motion. Dragging damps it locally through
-                    // `localScale` only, so the mini player's wave keeps running undisturbed.
-                    WavySeekTrack(state = sliderState, motion = motion, localScale = if (seeking) 0f else 1f)
+                    WavySeekTrack(
+                        state = sliderState,
+                        waveActive = waveActive && !seeking,
+                    )
                 },
             )
         }
@@ -514,7 +589,13 @@ private fun PlayerTimeline(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun PlayerTransportGroup(state: AppUiState, actions: AppActions, modifier: Modifier = Modifier) {
+internal fun PlayerTransportGroup(
+    state: AppUiState,
+    actions: AppActions,
+    wavePlayingPresentation: Boolean = state.stream.playing,
+    onWavePlayingRequested: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
     val stream = state.stream
     val enabled = canUsePlayerTransport(stream)
     val previousSource = remember { MutableInteractionSource() }
@@ -571,8 +652,16 @@ internal fun PlayerTransportGroup(state: AppUiState, actions: AppActions, modifi
                 PlayerIconAction("이전", R.drawable.ic_media_skip_previous, actions::onPlayPrevious,
                     modifier = actionSize.align(Alignment.CenterVertically).testTag("streamPrevious"),
                     enabled = canPlayPrevious(state, position), interactionSource = previousSource, iconSize = 28.dp * scale)
-                PlayerTransport(stream, actions, modifier = Modifier.align(Alignment.CenterVertically).size(playLayoutSize),
-                    large = true, interactionSource = playSource, scale = scale)
+                PlayerTransport(
+                    stream = stream,
+                    actions = actions,
+                    modifier = Modifier.align(Alignment.CenterVertically).size(playLayoutSize),
+                    large = true,
+                    interactionSource = playSource,
+                    scale = scale,
+                    wavePlayingPresentation = wavePlayingPresentation,
+                    onWavePlayingRequested = onWavePlayingRequested,
+                )
                 PlayerIconAction("다음", R.drawable.ic_media_skip_next, actions::onPlayNext,
                     modifier = actionSize.align(Alignment.CenterVertically).testTag("streamNext"),
                     enabled = canPlayNext(state),
@@ -594,9 +683,11 @@ private fun PlayerTransport(
     large: Boolean = false,
     interactionSource: MutableInteractionSource? = null,
     scale: Float = 1f,
+    wavePlayingPresentation: Boolean = stream.playing,
+    onWavePlayingRequested: (Boolean) -> Unit = {},
 ) {
     val label = when {
-        stream.playing -> "일시정지"
+        wavePlayingPresentation -> "일시정지"
         stream.ended -> "처음부터 재생"
         else -> "계속 듣기"
     }
@@ -605,8 +696,11 @@ private fun PlayerTransport(
         tooltip = { PlainTooltip { Text(label) } }, state = rememberTooltipState(),
     ) {
         FilledIconToggleButton(
-            checked = stream.playing,
-            onCheckedChange = { if (it) actions.onResume() else actions.onPause() },
+            checked = wavePlayingPresentation,
+            onCheckedChange = {
+                onWavePlayingRequested(it)
+                if (it) actions.onResume() else actions.onPause()
+            },
             shapes = IconButtonDefaults.toggleableShapes(),
             modifier = modifier.then(if (large) Modifier.size(80.dp * scale) else Modifier.size(IconButtonDefaults.mediumContainerSize()))
                 .semantics { contentDescription = label; stateDescription = playerStatus(stream) }
@@ -614,7 +708,7 @@ private fun PlayerTransport(
             enabled = canUsePlayerTransport(stream),
             interactionSource = interactionSource,
         ) {
-            Crossfade(stream.playing, animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+            Crossfade(wavePlayingPresentation, animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
                 label = "playerTransportIcon") { playing ->
                 Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play), null,
                     Modifier.size((if (large) IconButtonDefaults.largeIconSize else IconButtonDefaults.mediumIconSize) * scale))
@@ -678,6 +772,9 @@ private fun playerSourceKey(stream: StreamingState): String = when {
     stream.source == PlaybackSource.BOT -> stream.botFileId?.let { "bot:$it" } ?: "bot:invalid"
     else -> ""
 }
+
+internal fun playerWaveSourceIdentity(stream: StreamingState): String =
+    "${playerSourceKey(stream)}:service:${stream.serviceGeneration}"
 
 private fun formatTime(ms: Long): String {
     val totalSeconds = (ms.coerceAtLeast(0L) / 1000L).toInt()

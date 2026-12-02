@@ -21,7 +21,6 @@ import io.github.polarfox0317.sikboonge.AudioResult
 import io.github.polarfox0317.sikboonge.BotCredentials
 import io.github.polarfox0317.sikboonge.BotRuntime
 import io.github.polarfox0317.sikboonge.ReconnectStart
-import io.github.polarfox0317.sikboonge.BotPrivateStore
 import io.github.polarfox0317.sikboonge.BotUiState
 import io.github.polarfox0317.sikboonge.BotVideo
 import io.github.polarfox0317.sikboonge.TagPolicy
@@ -43,9 +42,12 @@ import io.github.polarfox0317.sikboonge.StreamingState
 import io.github.polarfox0317.sikboonge.UserFacingErrors
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -62,7 +64,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Activity-scoped state owner. Construction/rebinding never starts playback or conversion. */
 class AppController(
@@ -75,6 +80,24 @@ class AppController(
     private val appContext = context.applicationContext
     private val savedUiPreferences = appContext.getSharedPreferences("sikboonge_ui_preferences", Context.MODE_PRIVATE)
     private val playbackQueueStore = PlaybackQueueStore(appContext)
+    private val playlistStore = SavedPlaylistStore(appContext)
+    private val playlistWriter = Mutex()
+    private val playlistCursorWrites = PlaylistCursorWriteGate.shared(appContext.filesDir.absolutePath)
+    private val pendingPlaylistCursors = mutableMapOf<String, Pair<Long, PlaylistCursor>>()
+    private var playlistLoadFailed = false
+    private var pendingPlaylistEntries: List<SavedPlaylistEntry> = emptyList()
+    private var playlistDialogGeneration = 0L
+    private var playlistMutationCount = 0
+    private val playlistLocalDurations = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private var playlistDetailsJob: Job? = null
+    private var playlistPlaybackJob: Job? = null
+    private var playlistSearchJob: Job? = null
+    private var catalogPrimeJob: Job? = null
+    @Volatile private var playlistPlaybackEpoch = 0L
+    private var lastPlaylistWriteAt = 0L
+    private var lastPlaylistCandidate: PlaylistProgress? = null
+    private val catalogPlaybackRows = mutableMapOf<String, BotVideo>()
+    private var lastBotCatalogScope: String? = null
     private val controllerJob = SupervisorJob(scope?.coroutineContext?.get(Job))
     private val controllerScope = CoroutineScope(Dispatchers.Main.immediate + controllerJob)
     private val interaction = MutableStateFlow(InteractionState(
@@ -82,6 +105,8 @@ class AppController(
         downloadExecutionMode = DownloadExecutionPreferences.load(appContext),
         libraryLayout = ListLayout.entries.firstOrNull { it.name == savedUiPreferences.getString("library_layout", null) } ?: ListLayout.List,
         botLayout = ListLayout.entries.firstOrNull { it.name == savedUiPreferences.getString("bot_layout", null) } ?: ListLayout.List,
+        playlistStartMode = PlaylistPreferences.loadStartMode(appContext),
+        playlistMissingItemPolicy = PlaylistPreferences.loadMissingItemPolicy(appContext),
         notificationsAllowed = notificationsAllowed(),
     ))
     private val mutableMessages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 64)
@@ -139,6 +164,8 @@ class AppController(
     private var botPlaybackTimeoutJob: Job? = null
     internal var botPlaybackRecovery: BotPlaybackRecovery = TelegramBotPlaybackRecovery
     internal var botPlaybackWaitMs: Long = BotPendingPlaybackEngine.DEFAULT_TIMEOUT_MS
+    /** The queue occurrence a waiting Bot play names, so a test can assert it is a real row. */
+    internal fun pendingEntryIdForTest(): String? = pendingBotPlayback.current?.entryId
 
     /**
      * The current playable item and its playhead. Only a live READY source or a real end counts.
@@ -217,6 +244,52 @@ class AppController(
     )
 
     init {
+        controllerScope.launch {
+            playlistStore.state.collect { rows ->
+                val input = interaction.value
+                val before = input.playlists.firstOrNull { it.id == input.selectedPlaylistId }
+                val after = rows.firstOrNull { it.id == input.selectedPlaylistId }
+                val selected = rows.firstOrNull { it.id == input.selectedPlaylistId }
+                val retainedSelection = input.playlistSelectedEntryIds.intersect(selected?.entries?.mapTo(mutableSetOf()) { it.id }.orEmpty())
+                interaction.update { it.copy(
+                    playlists = mergePendingPlaylistCursors(rows),
+                    playlistSelectedEntryIds = retainedSelection,
+                    selectionMode = if (it.destination == Destination.Playlists && input.playlistSelectedEntryIds.isNotEmpty() && retainedSelection.isEmpty()) false else it.selectionMode,
+                ) }
+                if (before?.id != after?.id || before?.entries != after?.entries) refreshPlaylistItems()
+            }
+        }
+        controllerScope.launch {
+            try {
+                withContext(Dispatchers.IO) { playlistWriter.withLock { playlistStore.load() } }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                playlistLoadFailed = true
+                notice("재생목록을 읽지 못했어요. 저장된 데이터는 그대로 보존했어요.", true)
+            } finally {
+                interaction.update { it.copy(playlistsLoading = false) }
+            }
+        }
+        controllerScope.launch {
+            combine(interaction, StreamPlayback.state) { input, stream -> playlistProgress(input, stream) }
+                .distinctUntilChanged().collect { candidate ->
+                    if (candidate == null) {
+                        val row = playlistProgressRow(interaction.value, StreamPlayback.state.value)
+                        if (row?.originPlaylistId != lastPlaylistCandidate?.playlistId ||
+                            row?.originEntryId != lastPlaylistCandidate?.entryId) lastPlaylistCandidate = null
+                        return@collect
+                    }
+                    val previous = lastPlaylistCandidate
+                    lastPlaylistCandidate = candidate
+                    val now = System.currentTimeMillis()
+                    if (previous?.playlistId != candidate.playlistId || previous?.entryId != candidate.entryId ||
+                        !candidate.playing || candidate.completed || now - lastPlaylistWriteAt >= BOOKMARK_WRITE_INTERVAL_MS) {
+                        lastPlaylistWriteAt = now
+                        persistPlaylistProgress(candidate)
+                    }
+                }
+        }
         restorePersistedPlaybackSession()
         PlaybackQueueTransport.bind(
             owner = this,
@@ -400,6 +473,8 @@ class AppController(
         }
         controllerScope.launch {
             botState.map { it.videos }.distinctUntilChanged().collect { videos ->
+                refreshPlaylistItems()
+                if (interaction.value.botQuery != ListQuery()) onBotQueryChanged(interaction.value.botQuery)
                 if (videos.isNotEmpty()) withContext(Dispatchers.IO) {
                     // Same migration as the former LaunchedEffect(bot.videos); no fixture branches.
                     runCatching { AppStore.attachMissingArtwork(appContext, videos) }
@@ -410,16 +485,31 @@ class AppController(
         controllerScope.launch {
             // Every signal a waiting Bot play depends on, including the list content and file ids that
             // a reconnect reissues. Watching only counts or a couple of flags would miss real changes.
-            botState.collect { observePendingBotPlayback() }
+            botState.collect {
+                val scope = BotRuntime.catalogScopeId()
+                if (scope != lastBotCatalogScope) {
+                    if (lastBotCatalogScope != null) cancelPendingBotPlayback()
+                    lastBotCatalogScope = scope
+                    playlistSearchJob?.cancel()
+                    interaction.update { it.copy(botCatalogResults = null) }
+                    catalogPlaybackRows.keys.removeAll { !it.startsWith("$scope:") }
+                    primeQueueCatalog()
+                    refreshPlaylistItems()
+                    if (interaction.value.botQuery != ListQuery()) onBotQueryChanged(interaction.value.botQuery)
+                }
+                observePendingBotPlayback()
+            }
         }
         controllerScope.launch {
             libraryRows.collect {
+                refreshPlaylistItems()
                 resolveRestoredQueue()
             }
         }
         controllerScope.launch {
             // A loaded inbox can carry unchanged videos; the owner must still be marked as loaded.
             botState.map { it.initialStateLoaded }.distinctUntilChanged().collect {
+                primeQueueCatalog()
                 resolveRestoredQueue()
             }
         }
@@ -500,6 +590,7 @@ class AppController(
         putString("destination", when (input.destination) {
             Destination.Convert -> "convert"
             Destination.Library -> "library"
+            Destination.Playlists -> "playlists"
             Destination.Bot -> "bot"
             Destination.Settings -> "settings"
         })
@@ -515,6 +606,7 @@ class AppController(
         saveQuery(this, "botQuery", input.botQuery)
         putString("settingsOrigin", when (input.settingsOrigin) {
             Destination.Library -> "library"
+            Destination.Playlists -> "playlists"
             Destination.Bot -> "bot"
             else -> "convert"
         })
@@ -523,6 +615,7 @@ class AppController(
             SettingsPage.Licenses -> "licenses"
             is SettingsPage.LicenseDetail -> "license_detail"
         })
+        putString("selectedPlaylistId", input.selectedPlaylistId)
         putString("settingsLicenseId", (input.settingsPage as? SettingsPage.LicenseDetail)?.id)
         putBoolean("botSetupRequested", input.botSetupRequested)
         putBoolean("playerExpanded", input.playerExpanded)
@@ -643,11 +736,13 @@ class AppController(
             destination = when (saved.getString("destination")) {
                 "convert", "listen" -> Destination.Convert
                 "library" -> Destination.Library
+                "playlists" -> Destination.Playlists
                 "bot" -> Destination.Bot
                 "botSettings" -> Destination.Settings
                 "settings" -> Destination.Settings
                 else -> Destination.Bot
             },
+            selectedPlaylistId = saved.getString("selectedPlaylistId"),
             videoUri = saved.getString("videoUri")?.takeIf { uri -> Uri.parse(uri).scheme == "content" },
             videoName = saved.getString("videoName").orEmpty(),
             videoSizeBytes = saved.getLong("videoSizeBytes", -1L).takeIf { it >= 0L },
@@ -657,6 +752,7 @@ class AppController(
             libraryQuery = query("libraryQuery"), botQuery = query("botQuery"),
             settingsOrigin = when (saved.getString("settingsOrigin")) {
                 "library" -> Destination.Library
+                "playlists" -> Destination.Playlists
                 "bot" -> Destination.Bot
                 "convert", "listen" -> Destination.Convert
                 else -> Destination.Bot
@@ -739,9 +835,15 @@ class AppController(
             live = { row ->
                 if (row.entryId in deletedEntryIds || row.key in deletedMediaKeys) null else when (row.sourceKind) {
                     PlaybackSource.LOCAL_AUDIO -> (libraryHistory.value + listOfNotNull(libraryState.value.result))
-                        .firstOrNull { queueItem(it).key == row.key }?.let(::queueItem)
-                    PlaybackSource.BOT -> botState.value.videos
-                        .firstOrNull { it.messageId == row.botMessageId && it.chatId == row.botChatId }?.let(::queueItem)
+                        .firstOrNull { (row.libraryId != null && it.libraryId == row.libraryId) || queueItem(it).key == row.key }
+                        ?.let { queueItem(it).copy(key = row.key) }
+                    PlaybackSource.BOT -> {
+                        val scope = BotRuntime.catalogScopeId()
+                        if (row.botScopeId != null && row.botScopeId != scope) null
+                        else (botState.value.videos.firstOrNull { it.messageId == row.botMessageId && it.chatId == row.botChatId }
+                            ?: catalogPlaybackRows[catalogRowKey(row.botScopeId, row.botChatId, row.botMessageId)])
+                            ?.let { queueItem(it).copy(key = row.key) }
+                    }
                     PlaybackSource.NONE -> null
                 }
             },
@@ -750,7 +852,9 @@ class AppController(
     /** The library publishes its persisted rows synchronously; the bot inbox restores asynchronously. */
     private fun isOwnerLoaded(source: PlaybackSource): Boolean = when (source) {
         PlaybackSource.LOCAL_AUDIO -> AppStore.history.value.isNotEmpty() || AppStore.state.value.result != null
-        PlaybackSource.BOT -> botState.value.initialStateLoaded
+        // The visible page is not the owner of the whole catalog. A row outside that page stays
+        // pending until an exact catalog lookup resolves it; absence is never proof of deletion.
+        PlaybackSource.BOT -> false
         PlaybackSource.NONE -> true
     }
 
@@ -970,6 +1074,10 @@ class AppController(
                 botChatId = item.botChatId,
                 botFileId = item.botFileId,
                 artworkPath = item.artworkPath,
+                libraryId = item.libraryId,
+                botScopeId = item.botScopeId,
+                originPlaylistId = item.originPlaylistId,
+                originEntryId = item.originEntryId,
             )
         }
         return PlaybackQueueSnapshot(
@@ -995,8 +1103,522 @@ class AppController(
         onSharedIntent(uri?.toString(), eventToken)
     }
 
+    private data class PlaylistProgress(
+        val playlistId: String,
+        val entryId: String,
+        val positionMs: Long,
+        val playing: Boolean,
+        val completed: Boolean,
+        val epoch: Long,
+    )
+
+    private fun playlistProgressRow(input: InteractionState, stream: StreamingState): QueueItemUi? {
+        if (isSeparatedPausedStream(stream)) {
+            val key = pausedCurrentSourceKey ?: pausedQueueKey(stream, input.queue).takeIf { it.isNotEmpty() } ?: return null
+            val index = pausedQueueIndex(input.queue, input.queueIndex, input.queueResumeIndex, key)
+            return input.queue.getOrNull(index)?.takeIf { it.key == key }
+        }
+        return input.queue.getOrNull(input.queueIndex) ?: input.queue.getOrNull(input.queueResumeIndex)
+    }
+
+    private fun playlistProgress(input: InteractionState, stream: StreamingState): PlaylistProgress? {
+        if (stream.source == PlaybackSource.NONE) return null
+        val row = playlistProgressRow(input, stream) ?: return null
+        val playlistId = row.originPlaylistId ?: return null
+        val entryId = row.originEntryId ?: return null
+        if (!isSeparatedPausedStream(stream) && !queueItemMatches(row, stream)) return null
+        if (stream.resolving || stream.buffering || (!stream.ready && !stream.ended)) return null
+        val playlist = input.playlists.firstOrNull { it.id == playlistId } ?: return null
+        if (playlist.entries.none { it.id == entryId }) return null
+        val currentIndex = input.queue.indexOfFirst { it.entryId == row.entryId }
+        val completed = stream.ended && input.queue.drop(currentIndex + 1).none { it.originPlaylistId == playlistId }
+        val position = if (isSeparatedPausedStream(stream)) pausedSourcePositions[row.key]?.positionMs ?: stream.positionMs
+            else playheadPositionMs(stream)
+        return PlaylistProgress(playlistId, entryId, position.coerceAtLeast(0L),
+            stream.playing, completed, playlistPlaybackEpoch)
+    }
+
+    private fun mergePendingPlaylistCursors(rows: List<SavedPlaylist>): List<SavedPlaylist> = rows.map { row ->
+        pendingPlaylistCursors[row.id]?.second?.takeIf { cursor -> row.entries.any { it.id == cursor.entryId } }
+            ?.let { row.copy(cursor = it) } ?: row
+    }
+
+    private fun reservePlaylistCursor(progress: PlaylistProgress): Long {
+        val revision = playlistCursorWrites.issue(progress.playlistId)
+        pendingPlaylistCursors[progress.playlistId] = revision to PlaylistCursor(
+            progress.entryId, progress.positionMs, completed = progress.completed)
+        interaction.update { it.copy(playlists = mergePendingPlaylistCursors(it.playlists)) }
+        return revision
+    }
+
+    private fun finishPlaylistCursor(progress: PlaylistProgress, revision: Long) {
+        if (pendingPlaylistCursors[progress.playlistId]?.first != revision) return
+        pendingPlaylistCursors.remove(progress.playlistId)
+        interaction.update { it.copy(playlists = mergePendingPlaylistCursors(playlistStore.state.value)) }
+    }
+
+    private suspend fun writePlaylistProgress(progress: PlaylistProgress, revision: Long, closing: Boolean) {
+        withContext(Dispatchers.IO) {
+            playlistWriter.withLock {
+                if (!playlistCursorWrites.isCurrent(progress.playlistId, revision)) return@withLock
+                if (!closing && progress.epoch != playlistPlaybackEpoch) return@withLock
+                if (playlistStore.state.value.firstOrNull { it.id == progress.playlistId }
+                        ?.entries?.none { it.id == progress.entryId } != false) return@withLock
+                playlistStore.updateCursor(progress.playlistId, PlaylistCursor(
+                    progress.entryId, progress.positionMs, completed = progress.completed))
+            }
+        }
+    }
+
+    private fun persistPlaylistProgress(progress: PlaylistProgress, closing: Boolean = false) {
+        if (!closing && progress.epoch != playlistPlaybackEpoch) return
+        val revision = reservePlaylistCursor(progress)
+        controllerScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (closing) withContext(NonCancellable) { writePlaylistProgress(progress, revision, closing = true) }
+                else writePlaylistProgress(progress, revision, closing = false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice("재생목록의 이어듣기 위치를 저장하지 못했어요.", true)
+            } finally {
+                finishPlaylistCursor(progress, revision)
+            }
+        }
+    }
+
+    private fun mutatePlaylists(onSuccess: () -> Unit = {}, action: () -> Unit) {
+        if (playlistLoadFailed || interaction.value.playlistsLoading) {
+            notice("재생목록을 읽은 뒤 다시 시도해 주세요.", true)
+            return
+        }
+        playlistMutationCount++
+        interaction.update { it.copy(playlistSaving = true) }
+        controllerScope.launch {
+            try {
+                withContext(Dispatchers.IO) { playlistWriter.withLock { action() } }
+                onSuccess()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice("재생목록을 저장하지 못했어요. 다시 시도해 주세요.", true)
+            } finally {
+                playlistMutationCount--
+                interaction.update { it.copy(playlistSaving = playlistMutationCount > 0) }
+            }
+        }
+    }
+
+    private fun playlistMedia(result: AudioResult) = PlaylistMediaRef(
+        sourceKind = PlaybackSource.LOCAL_AUDIO, libraryId = result.libraryId)
+
+    private fun playlistMedia(video: BotVideo, scope: String) = PlaylistMediaRef(
+        sourceKind = PlaybackSource.BOT, botScopeId = scope,
+        botChatId = video.chatId, botMessageId = video.messageId)
+
+    private fun catalogRowKey(scope: String?, chatId: Long?, messageId: Long?) = "$scope:$chatId:$messageId"
+
+    private fun primeQueueCatalog() {
+        val scope = BotRuntime.catalogScopeId() ?: return
+        val rows = interaction.value.queue.filter { it.sourceKind == PlaybackSource.BOT &&
+            (it.botScopeId == null || it.botScopeId == scope) && it.botChatId != null && it.botMessageId != null }
+        if (rows.isEmpty()) return
+        catalogPrimeJob?.cancel()
+        catalogPrimeJob = controllerScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                rows.mapNotNull { row ->
+                    runCatching { BotRuntime.catalogVideo(appContext, scope, row.botChatId!!, row.botMessageId!!) }
+                        .getOrNull()?.let { row to it }
+                }
+            }
+            if (scope != BotRuntime.catalogScopeId()) return@launch
+            loaded.forEach { (row, video) ->
+                catalogPlaybackRows[catalogRowKey(row.botScopeId, row.botChatId, row.botMessageId)] = video
+                catalogPlaybackRows[catalogRowKey(scope, row.botChatId, row.botMessageId)] = video
+            }
+            resolveRestoredQueue()
+            catalogPrimeJob = null
+            observePendingBotPlayback()
+        }
+    }
+
+    private fun refreshPlaylistItems() {
+        playlistDetailsJob?.cancel()
+        val input = interaction.value
+        val playlist = input.playlists.firstOrNull { it.id == input.selectedPlaylistId }
+        if (playlist == null) {
+            interaction.update { it.copy(playlistItems = emptyList()) }
+            return
+        }
+        val history = (libraryHistory.value + listOfNotNull(libraryState.value.result)).associateBy { it.libraryId }
+        val scope = BotRuntime.catalogScopeId()
+        playlistDetailsJob = controllerScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                playlist.entries.map { entry ->
+                    val ref = entry.media
+                    when {
+                        entry.sourceDeleted -> PlaylistItemUi(entry, entry.title, entry.artworkPath, "원본이 삭제됐어요")
+                        ref.sourceKind == PlaybackSource.LOCAL_AUDIO -> {
+                            val audio = ref.libraryId?.let(history::get)
+                            PlaylistItemUi(entry, audio?.name ?: entry.title, audio?.artworkPath ?: entry.artworkPath,
+                                if (audio == null || LocalPlaybackPolicy.ownedAudioFile(appContext.filesDir, audio.path) == null)
+                                    "보관함에 원본이 없어요" else null,
+                                durationMs = audio?.libraryId?.let { playlistLocalDurations[it]?.takeIf { value -> value > 0L } })
+                        }
+                        ref.sourceKind == PlaybackSource.BOT -> {
+                            val sameScope = ref.botScopeId != null && ref.botScopeId == scope
+                            val video = if (sameScope && ref.botChatId != null && ref.botMessageId != null)
+                                runCatching { BotRuntime.catalogVideo(appContext, ref.botScopeId, ref.botChatId, ref.botMessageId) }.getOrNull()
+                            else null
+                            PlaylistItemUi(entry, video?.displayName ?: entry.title, video?.thumbnailPath ?: entry.artworkPath,
+                                when {
+                                    !sameScope -> "연결한 봇 계정에서 확인할 수 없어요"
+                                    video == null -> "원본 정보를 확인할 수 없어요"
+                                    video.needsForward -> "영상을 봇에 다시 전달해 주세요"
+                                    else -> null
+                                }, durationMs = video?.durationSeconds?.takeIf { it > 0 }?.toLong()?.times(1000L))
+                        }
+                        else -> PlaylistItemUi(entry, entry.title, entry.artworkPath, "재생할 수 없는 항목이에요")
+                    }
+                }
+            }
+            if (interaction.value.selectedPlaylistId != playlist.id) return@launch
+            interaction.update { it.copy(playlistItems = resolved) }
+            // Show the rows before probing media files. A long playlist must not wait for every
+            // duration to be extracted before its first items become usable.
+            val audioToMeasure = playlist.entries.filterNot { it.sourceDeleted }.mapNotNull { entry ->
+                entry.media.libraryId?.let(history::get)
+            }.distinctBy { it.libraryId }.filterNot { playlistLocalDurations.containsKey(it.libraryId) }
+            for (chunk in audioToMeasure.chunked(16)) {
+                withContext(Dispatchers.IO) { chunk.forEach { playlistAudioDuration(it) } }
+                if (interaction.value.selectedPlaylistId != playlist.id) return@launch
+                interaction.update { input -> input.copy(playlistItems = input.playlistItems.map { item ->
+                    val duration = item.entry.media.libraryId?.let { playlistLocalDurations[it]?.takeIf { value -> value > 0L } }
+                    if (duration != null && duration != item.durationMs) item.copy(durationMs = duration) else item
+                }) }
+            }
+        }
+    }
+
+    /** Local media metadata is probed on the caller's IO dispatcher and cached by stable identity. */
+    private fun playlistAudioDuration(audio: AudioResult): Long? {
+        val file = LocalPlaybackPolicy.ownedAudioFile(appContext.filesDir, audio.path) ?: return null
+        return playlistLocalDurations.computeIfAbsent(audio.libraryId) {
+            val metadata = MediaMetadataRetriever()
+            try {
+                metadata.setDataSource(file.path)
+                metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            } catch (_: Exception) { 0L }
+            finally { runCatching { metadata.release() } }
+        }.takeIf { it > 0L }
+    }
+
+    override fun onOpenPlaylist(id: String) {
+        if (interaction.value.playlists.none { it.id == id }) return
+        interaction.update { it.copy(destination = Destination.Playlists, selectedPlaylistId = id,
+            selectionMode = false, playlistSelectedEntryIds = emptySet(), playlistReordering = false) }
+        refreshPlaylistItems()
+    }
+
+    override fun onClosePlaylist() {
+        playlistDetailsJob?.cancel()
+        interaction.update { it.copy(selectedPlaylistId = null, playlistItems = emptyList(),
+            selectionMode = false, playlistSelectedEntryIds = emptySet(), playlistReordering = false,
+            playlistItemPickerVisible = false) }
+    }
+
+    override fun onCreatePlaylist(name: String) {
+        if (interaction.value.playlistSaving) return
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) { notice("재생목록 이름을 입력해 주세요.", true); return }
+        val pending = pendingPlaylistEntries.toList()
+        val dialogGeneration = playlistDialogGeneration
+        mutatePlaylists {
+            val created = playlistStore.create(trimmed)
+            if (pending.isNotEmpty()) playlistStore.addEntries(created.id, pending)
+            controllerScope.launch {
+                if (pendingPlaylistEntries == pending) pendingPlaylistEntries = emptyList()
+                if (dialogGeneration == playlistDialogGeneration) interaction.update {
+                    it.copy(playlistPickerVisible = false, playlistDialog = null)
+                }
+                if (pending.isEmpty() && dialogGeneration == playlistDialogGeneration) {
+                    interaction.update { it.copy(destination = Destination.Playlists, selectedPlaylistId = created.id) }
+                    refreshPlaylistItems()
+                }
+                else if (pending.isNotEmpty()) notice("재생목록에 추가했어요.")
+                else notice("재생목록을 만들었어요.")
+            }
+        }
+    }
+
+    override fun onRenamePlaylist(id: String, name: String) {
+        if (interaction.value.playlistSaving) return
+        if (name.isBlank()) { notice("재생목록 이름을 입력해 주세요.", true); return }
+        val generation = playlistDialogGeneration
+        mutatePlaylists(onSuccess = {
+            if (generation == playlistDialogGeneration) interaction.update { it.copy(playlistDialog = null) }
+        }) { playlistStore.rename(id, name.trim()) }
+    }
+
+    override fun onDeletePlaylist(id: String) {
+        if (interaction.value.playlistSaving) return
+        val generation = playlistDialogGeneration
+        mutatePlaylists(onSuccess = {
+            if (interaction.value.selectedPlaylistId == id) onClosePlaylist()
+            if (generation == playlistDialogGeneration) interaction.update { it.copy(playlistDialog = null) }
+        }) { playlistStore.delete(id) }
+    }
+
+    override fun onRequestCreatePlaylist() {
+        playlistDialogGeneration++
+        interaction.update { it.copy(playlistDialog = PlaylistDialog.Create) }
+    }
+
+    override fun onRequestRenamePlaylist(id: String) {
+        if (interaction.value.playlists.none { it.id == id }) return
+        playlistDialogGeneration++
+        interaction.update { it.copy(playlistDialog = PlaylistDialog.Rename(id)) }
+    }
+
+    override fun onRequestDeletePlaylist(id: String) {
+        if (interaction.value.playlists.none { it.id == id }) return
+        playlistDialogGeneration++
+        interaction.update { it.copy(playlistDialog = PlaylistDialog.Delete(id)) }
+    }
+
+    override fun onDismissPlaylistDialog() {
+        playlistDialogGeneration++
+        interaction.update { it.copy(playlistDialog = null) }
+    }
+
+    override fun onTogglePlaylistSelection(entryId: String) {
+        val input = interaction.value
+        val playlist = input.playlists.firstOrNull { it.id == input.selectedPlaylistId } ?: return
+        if (playlist.entries.none { it.id == entryId }) return
+        interaction.update { it.copy(
+            selectionMode = true, playlistReordering = false,
+            playlistSelectedEntryIds = if (entryId in it.playlistSelectedEntryIds) it.playlistSelectedEntryIds - entryId else it.playlistSelectedEntryIds + entryId,
+        ) }
+    }
+
+    override fun onTogglePlaylistReordering() {
+        if (interaction.value.selectedPlaylistId == null) return
+        interaction.update { it.copy(playlistReordering = !it.playlistReordering,
+            selectionMode = false, playlistSelectedEntryIds = emptySet()) }
+    }
+
+    override fun onRequestPlaylistItemPicker() {
+        if (interaction.value.selectedPlaylistId == null) return
+        onClearSelection()
+        interaction.update { it.copy(playlistItemPickerVisible = true, playlistReordering = false) }
+    }
+
+    override fun onDismissPlaylistItemPicker() {
+        interaction.update { it.copy(playlistItemPickerVisible = false) }
+    }
+
+    override fun onRemovePlaylistEntries(id: String, entryIds: Set<String>) =
+        mutatePlaylists { playlistStore.removeEntries(id, entryIds) }
+
+    override fun onMovePlaylistEntry(id: String, from: Int, to: Int) {
+        val playlist = interaction.value.playlists.firstOrNull { it.id == id } ?: return
+        val movingId = playlist.entries.getOrNull(from)?.id ?: return
+        val targetId = playlist.entries.getOrNull(to)?.id ?: return
+        if (movingId == targetId) return
+        mutatePlaylists {
+            val latest = playlistStore.state.value.firstOrNull { it.id == id } ?: return@mutatePlaylists
+            val currentFrom = latest.entries.indexOfFirst { it.id == movingId }
+            val currentTo = latest.entries.indexOfFirst { it.id == targetId }
+            if (currentFrom >= 0 && currentTo >= 0) playlistStore.moveEntry(id, currentFrom, currentTo)
+        }
+    }
+
+    override fun onRequestAddAudioToPlaylist(results: List<AudioResult>) {
+        if (results.isEmpty()) return
+        requestResolvedPlaylistEntries(results.map { SavedPlaylistEntry(media = playlistMedia(it), title = it.name, artworkPath = it.artworkPath) })
+    }
+
+    /** Lets the local review host supply fixture descriptors without touching Telegram. */
+    internal fun requestResolvedPlaylistEntries(entries: List<SavedPlaylistEntry>) {
+        if (entries.isEmpty()) return
+        pendingPlaylistEntries = entries
+        interaction.update { it.copy(playlistPickerVisible = true) }
+    }
+
+    internal fun addResolvedPlaylistEntries(id: String, entries: List<SavedPlaylistEntry>) =
+        mutatePlaylists { playlistStore.addEntries(id, entries) }
+
+    internal fun recordResolvedPlaylistCursor(id: String, entryId: String, positionMs: Long, completed: Boolean = false) {
+        if (interaction.value.playlists.none { it.id == id && it.entries.any { row -> row.id == entryId } }) return
+        val progress = PlaylistProgress(id, entryId, positionMs.coerceAtLeast(0L),
+            playing = false, completed = completed, epoch = playlistPlaybackEpoch)
+        val revision = reservePlaylistCursor(progress)
+        try {
+            runBlocking(Dispatchers.IO) { writePlaylistProgress(progress, revision, closing = true) }
+        } catch (_: Exception) {
+            notice("재생목록의 이어듣기 위치를 저장하지 못했어요.", true)
+        } finally {
+            finishPlaylistCursor(progress, revision)
+        }
+    }
+
+    override fun onRequestAddBotVideosToPlaylist(videos: List<BotVideo>) {
+        if (videos.isEmpty()) return
+        val scope = BotRuntime.catalogScopeId()
+        if (scope == null) { notice("저장된 봇 계정 정보를 확인한 뒤 다시 시도해 주세요.", true); return }
+        requestResolvedPlaylistEntries(videos.map { SavedPlaylistEntry(media = playlistMedia(it, scope), title = it.displayName, artworkPath = it.thumbnailPath) })
+    }
+
+    override fun onChoosePlaylist(id: String) {
+        val entries = pendingPlaylistEntries.toList()
+        if (entries.isEmpty()) return
+        mutatePlaylists {
+            playlistStore.addEntries(id, entries)
+            controllerScope.launch {
+                pendingPlaylistEntries = emptyList()
+                interaction.update { it.copy(playlistPickerVisible = false) }
+                onClearSelection()
+                notice("재생목록에 추가했어요.")
+            }
+        }
+    }
+
+    override fun onDismissPlaylistPicker() {
+        pendingPlaylistEntries = emptyList()
+        interaction.update { it.copy(playlistPickerVisible = false) }
+    }
+
+    override fun onAddPlaylistItems(id: String, libraryIds: Set<String>, botMessageIds: Set<Long>) {
+        val local = (libraryHistory.value + listOfNotNull(libraryState.value.result)).distinctBy { it.libraryId }
+            .filter { it.libraryId in libraryIds }
+            .map { SavedPlaylistEntry(media = playlistMedia(it), title = it.name, artworkPath = it.artworkPath) }
+        val scope = BotRuntime.catalogScopeId()
+        mutatePlaylists {
+            val bot = if (scope == null || botMessageIds.isEmpty()) emptyList() else
+                BotRuntime.catalogVideos(appContext, scope).filter { it.messageId in botMessageIds }
+                    .map { SavedPlaylistEntry(media = playlistMedia(it, scope), title = it.displayName, artworkPath = it.thumbnailPath) }
+            playlistStore.addEntries(id, local + bot)
+        }
+    }
+
+    override fun onPlaylistStartModeChanged(value: PlaylistStartMode) {
+        try {
+            PlaylistPreferences.saveStartMode(appContext, value)
+            interaction.update { it.copy(playlistStartMode = value) }
+        } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { notice("재생목록 설정을 저장하지 못했어요.", true) }
+    }
+
+    override fun onPlaylistMissingItemPolicyChanged(value: PlaylistMissingItemPolicy) {
+        try {
+            PlaylistPreferences.saveMissingItemPolicy(appContext, value)
+            interaction.update { it.copy(playlistMissingItemPolicy = value) }
+        } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { notice("재생목록 설정을 저장하지 못했어요.", true) }
+    }
+
+    override fun onLoadMoreBotVideos() { BotRuntime.loadMoreCatalog(appContext) }
+
+    private suspend fun playlistQueueEntries(playlist: SavedPlaylist): List<QueueItemUi> {
+        val history = (libraryHistory.value + listOfNotNull(libraryState.value.result)).associateBy { it.libraryId }
+        val scope = BotRuntime.catalogScopeId()
+        val resolved = withContext(Dispatchers.IO) {
+            playlist.entries.filterNot { it.sourceDeleted }.mapNotNull { entry ->
+                val ref = entry.media
+                when (ref.sourceKind) {
+                    PlaybackSource.LOCAL_AUDIO -> ref.libraryId?.let(history::get)?.takeIf {
+                        LocalPlaybackPolicy.ownedAudioFile(appContext.filesDir, it.path) != null
+                    }?.let { queueItem(it).copy(originPlaylistId = playlist.id, originEntryId = entry.id) to null }
+                    PlaybackSource.BOT -> {
+                        if (scope == null || ref.botScopeId != scope || ref.botChatId == null || ref.botMessageId == null) null
+                        else BotRuntime.catalogVideo(appContext, scope, ref.botChatId, ref.botMessageId)
+                            ?.takeIf { !it.needsForward }?.let { video ->
+                                queueItem(video).copy(
+                                    key = "bot:$scope:${video.chatId}:${video.messageId}", botScopeId = scope,
+                                    originPlaylistId = playlist.id, originEntryId = entry.id) to video
+                            }
+                    }
+                    PlaybackSource.NONE -> null
+                }
+            }
+        }
+        if (scope != BotRuntime.catalogScopeId() && resolved.any { it.first.sourceKind == PlaybackSource.BOT }) {
+            throw IOException("봇 계정이 변경되어 재생목록을 준비하지 못했어요.")
+        }
+        return resolved.map { (row, video) ->
+            if (video != null) {
+                catalogPlaybackRows[catalogRowKey(row.botScopeId, row.botChatId, row.botMessageId)] = video
+            }
+            row
+        }
+    }
+
+    override fun onPlayPlaylist(id: String, entryId: String?, forceRestart: Boolean) {
+        val playlist = interaction.value.playlists.firstOrNull { it.id == id } ?: return
+        val mode = interaction.value.playlistStartMode
+        playlistPlaybackJob?.cancel()
+        val epoch = ++playlistPlaybackEpoch
+        playlistPlaybackJob = controllerScope.launch {
+            try {
+                val queue = playlistQueueEntries(playlist)
+                if (epoch != playlistPlaybackEpoch) return@launch
+                if (queue.isEmpty()) { notice("지금 재생할 수 있는 항목이 없어요. 원본과 봇 계정을 확인해 주세요.", true); return@launch }
+                val target = playlistStartTarget(playlist, queue, entryId, mode, forceRestart, ::resumableBookmarkPosition)
+                if (target == null) { notice("선택한 항목은 지금 재생할 수 없어요.", true); return@launch }
+                val selected = target.index
+                val row = queue[selected]
+                val position = target.positionMs
+                playlistProgress(interaction.value, StreamPlayback.state.value)?.let { persistPlaylistProgress(it, closing = true) }
+                cancelPendingBotPlayback()
+                pendingResumeTarget = null
+                restoredQueueSpec = null
+                restoredQueue = emptyList()
+                queue.forEach { revivePlaybackBookmark(it.key) }
+                interaction.update { it.copy(queue = queue, queueIndex = selected, queueResumeIndex = selected,
+                    emptyPlayerVisible = false, resumePrompt = null, queueVisible = false, queueEditing = false, queueSelectedKeys = emptySet()) }
+                row.originEntryId?.let { origin ->
+                    lastPlaylistCandidate = PlaylistProgress(id, origin, position, playing = false, completed = false, epoch = epoch)
+                }
+                if (position == 0L) { bookmarks.restart(row.key, 0L); persistBookmarks() }
+                playTargetAt(row, position, fromQueue = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice("재생목록을 열지 못했어요. 저장된 데이터는 유지했어요.", true)
+            }
+        }
+    }
+
+    override fun onAppendPlaylistToQueue(id: String) {
+        val playlist = interaction.value.playlists.firstOrNull { it.id == id } ?: return
+        appendPlaylistSnapshot(playlist)
+    }
+
+    override fun onAppendPlaylistEntryToQueue(id: String, entryId: String) {
+        val playlist = interaction.value.playlists.firstOrNull { it.id == id } ?: return
+        val entry = playlist.entries.firstOrNull { it.id == entryId } ?: return
+        appendPlaylistSnapshot(playlist.copy(entries = listOf(entry)))
+    }
+
+    private fun appendPlaylistSnapshot(playlist: SavedPlaylist) {
+        val epoch = playlistPlaybackEpoch
+        controllerScope.launch {
+            try {
+                val rows = playlistQueueEntries(playlist)
+                if (epoch != playlistPlaybackEpoch) return@launch
+                if (rows.isEmpty()) { notice("추가할 수 있는 항목이 없어요.", true); return@launch }
+                rows.forEach { appendQueueItem(it, announce = false) }
+                notice("재생 대기열에 ${rows.size}개 항목을 추가했어요.")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { notice("재생 대기열에 추가하지 못했어요.", true) }
+        }
+    }
+
     override fun onTopLevelSelected(destination: Destination): Boolean {
-        require(destination == Destination.Convert || destination == Destination.Library || destination == Destination.Bot) { "Expected a top-level destination." }
+        require(destination == Destination.Convert || destination == Destination.Library || destination == Destination.Bot || destination == Destination.Playlists) { "Expected a top-level destination." }
         val before = interaction.value
         val oldTopLevel = before.let { input -> when (input.destination) {
             Destination.Settings -> input.settingsOrigin
@@ -1026,7 +1648,7 @@ class AppController(
 
     override fun onOpenSettings() {
         val origin = interaction.value.destination
-        if (origin != Destination.Convert && origin != Destination.Library && origin != Destination.Bot) return
+        if (origin != Destination.Convert && origin != Destination.Library && origin != Destination.Bot && origin != Destination.Playlists) return
         onClearSelection()
         interaction.update { it.copy(destination = Destination.Settings, settingsOrigin = origin, settingsPage = SettingsPage.Root, pendingLibraryDelete = null, pendingBotDelete = null) }
     }
@@ -1056,7 +1678,12 @@ class AppController(
     }
 
     override fun onBack(): Boolean = when {
+        interaction.value.playlistDialog != null -> { onDismissPlaylistDialog(); true }
+        interaction.value.playlistItemPickerVisible -> { onDismissPlaylistItemPicker(); true }
+        interaction.value.playlistPickerVisible -> { onDismissPlaylistPicker(); true }
         interaction.value.selectionMode -> { onClearSelection(); true }
+        interaction.value.playlistReordering -> { onTogglePlaylistReordering(); true }
+        interaction.value.destination == Destination.Playlists && interaction.value.selectedPlaylistId != null -> { onClosePlaylist(); true }
         interaction.value.destination == Destination.Bot && interaction.value.botSetupRequested -> { onCloseBotSetup(); true }
         interaction.value.destination == Destination.Settings -> {
             interaction.update { input -> when (input.settingsPage) {
@@ -1164,7 +1791,26 @@ class AppController(
             selectedAudioPaths = if (it.selectionMode) it.selectedAudioPaths.intersect(visiblePaths) else it.selectedAudioPaths) }
     }
 
-    override fun onBotQueryChanged(query: ListQuery) = updateBotQuery(query, botState.value.videos)
+    override fun onBotQueryChanged(query: ListQuery) {
+        updateBotQuery(query, interaction.value.botCatalogResults ?: botState.value.videos)
+        val expectedQuery = interaction.value.botQuery
+        playlistSearchJob?.cancel()
+        val scope = BotRuntime.catalogScopeId()
+        if (scope == null || query == ListQuery()) {
+            interaction.update { it.copy(botCatalogResults = null) }
+            return
+        }
+        playlistSearchJob = controllerScope.launch {
+            try {
+                delay(200L)
+                val rows = withContext(Dispatchers.IO) { BotRuntime.catalogVideos(appContext, scope) }
+                if (scope != BotRuntime.catalogScopeId() || interaction.value.botQuery != expectedQuery) return@launch
+                rows.forEach { catalogPlaybackRows[catalogRowKey(scope, it.chatId, it.messageId)] = it }
+                interaction.update { it.copy(botCatalogResults = rows) }
+                updateBotQuery(query, rows)
+            } catch (_: Exception) { notice("저장된 봇 목록을 검색하지 못했어요.", true) }
+        }
+    }
 
     internal fun updateBotQuery(query: ListQuery, items: List<BotVideo>) {
         val normalizedQuery = query.copy(tags = query.tags.mapTo(linkedSetOf(), TagPolicy::key))
@@ -1200,7 +1846,7 @@ class AppController(
         val normalized = TagPolicy.normalizeTags(tags)
         controllerScope.launch {
             val outcome = withContext(Dispatchers.IO) {
-                runCatching { BotPrivateStore(appContext).setVideoTags(video.chatId, video.messageId, normalized) }
+                runCatching { BotRuntime.setCatalogVideoTags(appContext, video.chatId, video.messageId, normalized) }
             }
             outcome.fold(
                 onSuccess = { updated ->
@@ -1448,7 +2094,7 @@ class AppController(
                 selectExistingQueueRow(entry, video.fileId)
                 preservePlayerSizeSourceKey = "bot:${video.fileId}"
                 preservePlayerSizeBotQueueKey = queueItem(video).key
-                playBotOrReconnect(video, 0L, prepareQueue = false)
+                playBotOrReconnect(video, 0L, prepareQueue = false, row = entry)
                 return
             }
             // A fresh play opens a new queue; a replayed row keeps the existing one and its order.
@@ -1598,7 +2244,7 @@ class AppController(
         pendingResumedPositionMs = positionMs
         if (canUseBotVideo(video)) return playBotVideo(video, positionMs)
         // Reuse the shared reconnect-and-play path; the queue is already the one being resumed.
-        playBotOrReconnect(video, positionMs, prepareQueue = false)
+        playBotOrReconnect(video, positionMs, prepareQueue = false, row = item)
         return true
     }
 
@@ -1608,6 +2254,7 @@ class AppController(
     }
 
     private fun startFreshQueue(item: QueueItemUi) {
+        playlistPlaybackEpoch++
         // A row played again explicitly is allowed to keep a new bookmark from now on.
         revivePlaybackBookmark(item.key)
         val playback = queueForPlayback(item)
@@ -1626,7 +2273,7 @@ class AppController(
     override fun onAddBotVideoToQueue(video: BotVideo) {
         if (!video.needsForward) appendQueueItem(queueItem(video))
     }
-    private fun appendQueueItem(item: QueueItemUi) {
+    private fun appendQueueItem(item: QueueItemUi, announce: Boolean = true) {
         // The user is queueing this media again, so the close's resume-point guard no longer applies.
         closedQueueMediaKeys.remove(item.key)
         interaction.update { input ->
@@ -1644,7 +2291,7 @@ class AppController(
             )
         }
         // Adding is always allowed, including a second copy of the same media, so there is one message.
-        notice("재생목록에 추가했어요")
+        if (announce) notice("재생 대기열에 추가했어요")
     }
 
     override fun onPlayPrevious() {
@@ -1712,10 +2359,7 @@ class AppController(
                     notice(LocalPlaybackPolicy.INVALID_AUDIO_ERROR, true, UserFacingErrors.Context.LOCAL_MEDIA)
                 }
                 PlaybackSource.BOT -> {
-                    val video = botState.value.videos.firstOrNull {
-                        if (item.botMessageId != null) it.messageId == item.botMessageId && it.chatId == item.botChatId
-                        else it.fileId == item.botFileId
-                    }
+                    val video = botVideoFor(item)
                     if (video != null && !video.needsForward) {
                         interaction.update { input ->
                             val selected = selectQueueEntry(input.queue, target)
@@ -1735,7 +2379,7 @@ class AppController(
                             // restored before the service request carries the position.
                             if (resumeAt != null) resumeBotAt(item, resumeAt) else playBotVideo(video)
                         } else {
-                            playBotOrReconnect(video, resumeAt ?: 0L, prepareQueue = false)
+                            playBotOrReconnect(video, resumeAt ?: 0L, prepareQueue = false, row = item)
                         }
                         return
                     }
@@ -1995,10 +2639,21 @@ class AppController(
     }
 
     /** The live inbox row for a bot queue entry; the queue row alone may predate its owner list. */
-    private fun botVideoFor(item: QueueItemUi): BotVideo? = botState.value.videos.firstOrNull {
-        if (item.botMessageId != null) it.messageId == item.botMessageId && it.chatId == item.botChatId
-        else it.fileId == item.botFileId
-    } ?: item.botFileId?.let { fileId -> botState.value.videos.firstOrNull { it.fileId == fileId } }
+    private fun availableBotRows(): List<BotVideo> {
+        val scope = BotRuntime.catalogScopeId()
+        val extra = if (scope == null) emptyList() else catalogPlaybackRows
+            .filterKeys { it.startsWith("$scope:") }.values.toList()
+        return (botState.value.videos + extra).distinctBy { it.chatId to it.messageId }
+    }
+
+    private fun botVideoFor(item: QueueItemUi): BotVideo? {
+        val scope = BotRuntime.catalogScopeId()
+        if (item.botScopeId != null && item.botScopeId != scope) return null
+        return availableBotRows().firstOrNull {
+            if (item.botMessageId != null) it.messageId == item.botMessageId && it.chatId == item.botChatId
+            else it.fileId == item.botFileId
+        } ?: catalogPlaybackRows[catalogRowKey(item.botScopeId, item.botChatId, item.botMessageId)]
+    }
 
     private fun libraryResultFor(path: String?): AudioResult? = path?.let { wanted ->
         (libraryHistory.value + listOfNotNull(libraryState.value.result))
@@ -2011,8 +2666,8 @@ class AppController(
      * describes the same queue entry, not a new one.
      */
     private fun resolvedEntry(item: QueueItemUi): QueueItemUi = when (item.sourceKind) {
-        PlaybackSource.BOT -> botVideoFor(item)?.let { queueItem(it).copy(entryId = item.entryId) } ?: item
-        PlaybackSource.LOCAL_AUDIO -> libraryResultFor(item.localAudioPath)?.let { queueItem(it).copy(entryId = item.entryId) } ?: item
+        PlaybackSource.BOT -> botVideoFor(item)?.let { queueItem(it).copy(entryId = item.entryId, originPlaylistId = item.originPlaylistId, originEntryId = item.originEntryId) } ?: item
+        PlaybackSource.LOCAL_AUDIO -> libraryResultFor(item.localAudioPath)?.let { queueItem(it).copy(entryId = item.entryId, originPlaylistId = item.originPlaylistId, originEntryId = item.originEntryId) } ?: item
         PlaybackSource.NONE -> item
     }
 
@@ -2049,6 +2704,34 @@ class AppController(
 
     /** Explicit UI close clears the queue and its resume state; pause is a separate operation. */
     override fun onStop() {
+        playlistPlaybackJob?.cancel()
+        val progress = playlistProgress(interaction.value, StreamPlayback.state.value)
+            ?: lastPlaylistCandidate?.takeIf { candidate ->
+                val row = playlistProgressRow(interaction.value, StreamPlayback.state.value)
+                interaction.value.playlists.any { it.id == candidate.playlistId && it.entries.any { row -> row.id == candidate.entryId } } &&
+                    row?.originPlaylistId == candidate.playlistId && row?.originEntryId == candidate.entryId
+            }
+        playlistPlaybackEpoch++
+        lastPlaylistCandidate = null
+        if (progress == null) {
+            closeActiveQueueSession()
+            return
+        }
+        cancelPendingBotPlayback()
+        val revision = reservePlaylistCursor(progress)
+        try {
+            // A user close commits one cursor before returning and retiring the session. This also
+            // prevents a destroyed controller's delayed close from stopping a newer controller.
+            runBlocking(Dispatchers.IO) { writePlaylistProgress(progress, revision, closing = true) }
+        } catch (_: Exception) {
+            notice("\uC7AC\uC0DD\uBAA9\uB85D\uC758 \uC774\uC5B4\uB4E3\uAE30 \uC704\uCE58\uB97C \uC800\uC7A5\uD558\uC9C0 \uBABB\uD588\uC5B4\uC694.", true)
+        } finally {
+            finishPlaylistCursor(progress, revision)
+            closeActiveQueueSession()
+        }
+    }
+
+    private fun closeActiveQueueSession() {
         // An explicit close deletes the playback session itself: queue, current row, resume point and
         // paused state all go. Only a pause or a returning process keeps the session.
         cancelPendingBotPlayback()
@@ -2138,10 +2821,13 @@ class AppController(
      * player error. Nothing here announces progress: the internal reconnect is invisible to the user.
      */
     private fun retryBotPlayback(stream: StreamingState) {
-        val queue = interaction.value.queue
-        val row = queue.firstOrNull { it.key == botQueueKeyForStream(stream) }
-            ?: queue.getOrNull(interaction.value.queueIndex)
-        val video = resolvedBotRetryTarget(botState.value.videos, row, stream.botFileId)
+        val input = interaction.value
+        val row = botRetryRow(input, stream)
+        if (row?.botScopeId != null && row.botScopeId != BotRuntime.catalogScopeId()) {
+            endPendingBotPlayback("현재 연결한 봇 계정의 항목이 아니에요.")
+            return
+        }
+        val video = resolvedBotRetryTarget(availableBotRows(), row, stream.botFileId)
             ?: row?.takeIf { it.sourceKind == PlaybackSource.BOT && it.botChatId != null && it.botMessageId != null }
                 ?.let { BotVideo(it.botFileId ?: 0, requireNotNull(it.botChatId), requireNotNull(it.botMessageId),
                     it.title, stream.sourceBytes, (stream.durationMs / 1000L).toInt(), 0L) }
@@ -2150,7 +2836,29 @@ class AppController(
             return
         }
         // A retry keeps the queue the player already shows; only the connection step is shared.
-        playBotOrReconnect(video, retryPlayheadMs(stream, row), prepareQueue = false)
+        playBotOrReconnect(video, retryPlayheadMs(stream, row), prepareQueue = false, row = row)
+    }
+
+    /**
+     * The row a Bot retry replays. The live media is only a filter: with a duplicate queued, the
+     * occurrence the player is actually on must win over whichever copy happens to sit first. A
+     * restored paused session has no live handle at all, so the occurrence the restore preserved is
+     * the next choice, and only then the first row of that media. A current row of another media is
+     * never reused, and a missing handle never widens the search to unrelated rows.
+     */
+    private fun botRetryRow(input: InteractionState, stream: StreamingState): QueueItemUi? {
+        val liveKey = botQueueKeyForStream(stream)
+        val pausedKey = pausedCurrentSourceKey
+        fun belongs(row: QueueItemUi?): QueueItemUi? = row?.takeIf { it.sourceKind == PlaybackSource.BOT }
+
+        belongs(input.queue.getOrNull(input.queueIndex))
+            ?.takeIf { row -> liveKey == null || row.key == liveKey }
+            ?.let { return it }
+        val pausedIndex = pausedQueueIndex(input.queue, input.queueIndex, input.queueResumeIndex, pausedKey)
+        belongs(input.queue.getOrNull(pausedIndex))
+            ?.takeIf { row -> liveKey == null || (pausedKey != null && row.key == pausedKey) || row.key == liveKey }
+            ?.let { return it }
+        return liveKey?.let { key -> belongs(input.queue.firstOrNull { it.key == key }) }
     }
 
     /**
@@ -2162,8 +2870,14 @@ class AppController(
      * Repeating the same item joins the waiting play instead of starting a second reconnect; a
      * different item replaces it with its own identity and position, so the wrong item never plays.
      */
-    private fun playBotOrReconnect(video: BotVideo, positionMs: Long, prepareQueue: Boolean) {
-        val item = queueItem(video)
+    private fun playBotOrReconnect(video: BotVideo, positionMs: Long, prepareQueue: Boolean, row: QueueItemUi? = null) {
+        val fresh = queueItem(video)
+        /*
+         * A retry keeps the queue entry it already shows. The pending wait records that entry's id,
+         * because deleting the row is what cancels it; a freshly minted id names no row, so the
+         * occurrence check could never match and a late reconnect would play a deleted row.
+         */
+        val item = row?.copy(botFileId = video.fileId) ?: fresh
         val bot = botState.value
         val reconnecting = botPlaybackRecovery.isReconnecting() || pendingBotPlayback.isPending
         val block = BotReconnectPolicy.block(
@@ -2269,6 +2983,7 @@ class AppController(
     /** Feeds one observation to the pending engine and applies its outcome. */
     private fun observePendingBotPlayback() {
         if (!pendingBotPlayback.isPending) return
+        if (catalogPrimeJob?.isActive == true) return
         val bot = botState.value
         if (bot.error != null && !bot.connected && !bot.busy && !botPlaybackRecovery.isReconnecting()) {
             endPendingBotPlayback(BotPendingPlaybackEngine.TIMED_OUT)
@@ -2282,11 +2997,11 @@ class AppController(
             setupComplete = bot.setupComplete,
             paired = bot.paired,
             initialStateLoaded = bot.initialStateLoaded,
-            videos = pendingVideoRows(bot.videos),
+            videos = pendingVideoRows(availableBotRows()),
         )) {
             BotPendingOutcome.Wait -> Unit
             is BotPendingOutcome.Play -> {
-                val video = botVideoForRow(bot.videos, outcome.target.chatId, outcome.target.messageId)
+                val video = botVideoForRow(availableBotRows(), outcome.target.chatId, outcome.target.messageId)
                 if (video == null) endPendingBotPlayback(BotPendingPlaybackEngine.MISSING_ITEM)
                 else playBotVideo(video, outcome.target.positionMs)
             }
@@ -2305,6 +3020,25 @@ class AppController(
         if (stream.source == PlaybackSource.BOT && stream.resolving) {
             StreamPlayback.publish(
                 stream.copy(resolving = false, buffering = false, error = message, suppressErrorToast = true),
+            )
+            return
+        }
+        /*
+         * A play that never started waiting still owes the user an answer: the restored paused player
+         * accepts the press but has no live wait, so asking it to reconnect to a row that is gone used
+         * to leave a button that did nothing. Only a Bot source with no error yet becomes that inline
+         * error; it starts no service, requests no reconnect and never shows a toast.
+         */
+        if (stream.source == PlaybackSource.BOT && stream.error == null) {
+            StreamPlayback.publish(
+                stream.copy(
+                    ready = false,
+                    resolving = false,
+                    buffering = false,
+                    playing = false,
+                    error = message,
+                    suppressErrorToast = true,
+                ),
             )
         }
     }
@@ -2328,7 +3062,8 @@ class AppController(
     /** The queue key of the Bot row the player is showing, when one can be derived. */
     private fun botQueueKeyForStream(stream: StreamingState): String? =
         stream.botFileId?.let { fileId ->
-            botState.value.videos.firstOrNull { it.fileId == fileId }?.let { queueItem(it).key }
+            interaction.value.queue.firstOrNull { it.sourceKind == PlaybackSource.BOT && it.botFileId == fileId }?.key
+                ?: availableBotRows().firstOrNull { it.fileId == fileId }?.let { queueItem(it).key }
         }
 
     /** The playhead a retry continues from: the live position, else the saved bookmark, else 0. */
@@ -2415,7 +3150,7 @@ class AppController(
                         selectedAudioPaths = input.selectedAudioPaths.mapTo(mutableSetOf()) { if (canonicalPath(it) == oldPath) renamed.path else it },
                         pendingSaveResult = if (input.pendingSaveResult?.path?.let(::canonicalPath) == oldPath) renamed else input.pendingSaveResult,
                         // Metadata refresh only: every queued occurrence keeps its own id.
-                        queue = input.queue.map { item -> if (item.localAudioPath?.let(::canonicalPath) == oldPath) queueItem(renamed).copy(entryId = item.entryId) else item },
+                        queue = input.queue.map { item -> if (item.localAudioPath?.let(::canonicalPath) == oldPath) queueItem(renamed).copy(entryId = item.entryId, originPlaylistId = item.originPlaylistId, originEntryId = item.originEntryId) else item },
                     ) }
                     notice("오디오 이름을 변경했어요.")
                 },
@@ -2439,6 +3174,8 @@ class AppController(
         }
         try {
             val outcome = AppStore.removeMany(appContext, results)
+            val missingPolicy = interaction.value.playlistMissingItemPolicy
+            mutatePlaylists { results.forEach { playlistStore.markSourceDeleted(playlistMedia(it), missingPolicy) } }
             updateLibraryQuery(interaction.value.libraryQuery.withAvailableTags(AppStore.history.value.map(AudioResult::tags)), AppStore.history.value)
             removeMediaFromQueue(results.mapTo(mutableSetOf()) { queueItem(it).key })
             if (outcome.failedFileDeletes == 0) notice("보관함에서 ${outcome.removedEntries}개 항목을 삭제했어요.")
@@ -2448,7 +3185,7 @@ class AppController(
         finally { interaction.update { it.copy(pendingLibraryDelete = null) } }
     }
 
-    override fun onBeginSelection() { interaction.update { it.copy(selectionMode = true, selectedAudioPaths = emptySet(), selectedBotMessageIds = emptySet()) } }
+    override fun onBeginSelection() { interaction.update { it.copy(selectionMode = true, selectedAudioPaths = emptySet(), selectedBotMessageIds = emptySet(), playlistSelectedEntryIds = emptySet(), playlistReordering = false) } }
     override fun onToggleAudioSelection(path: String) { interaction.update { it.copy(selectedAudioPaths = if (path in it.selectedAudioPaths) it.selectedAudioPaths - path else it.selectedAudioPaths + path) } }
     override fun onToggleBotSelection(messageId: Long) { interaction.update { it.copy(selectedBotMessageIds = if (messageId in it.selectedBotMessageIds) it.selectedBotMessageIds - messageId else it.selectedBotMessageIds + messageId) } }
     override fun onSelectAllCurrentItems() {
@@ -2459,13 +3196,18 @@ class AppController(
             }
             Destination.Bot -> {
                 val input = interaction.value
-                val ids = filterBot(applyBotTagOverrides(botState.value.videos, input.botVideoTagsOverrides), input.botQuery).mapTo(mutableSetOf(), BotVideo::messageId)
+                val ids = filterBot(applyBotTagOverrides(input.botCatalogResults ?: botState.value.videos, input.botVideoTagsOverrides), input.botQuery).mapTo(mutableSetOf(), BotVideo::messageId)
                 interaction.update { it.copy(selectedBotMessageIds = if (ids.isNotEmpty() && it.selectedBotMessageIds.containsAll(ids)) emptySet() else ids) }
+            }
+            Destination.Playlists -> {
+                val input = interaction.value
+                val ids = input.playlists.firstOrNull { it.id == input.selectedPlaylistId }?.entries?.mapTo(mutableSetOf()) { it.id }.orEmpty()
+                interaction.update { it.copy(playlistSelectedEntryIds = if (ids.isNotEmpty() && it.playlistSelectedEntryIds.containsAll(ids)) emptySet() else ids) }
             }
             else -> Unit
         }
     }
-    override fun onClearSelection() { interaction.update { it.copy(selectionMode = false, selectedAudioPaths = emptySet(), selectedBotMessageIds = emptySet()) } }
+    override fun onClearSelection() { interaction.update { it.copy(selectionMode = false, selectedAudioPaths = emptySet(), selectedBotMessageIds = emptySet(), playlistSelectedEntryIds = emptySet(), playlistReordering = false) } }
 
     override fun onConnectBot(credentials: BotCredentials) {
         cancelPendingBotPlayback()
@@ -2515,7 +3257,9 @@ class AppController(
     }
     override fun onRequestBotDelete(messageIds: Set<Long>) { interaction.update { it.copy(pendingBotDelete = messageIds.toSet().takeIf(Set<Long>::isNotEmpty)) } }
     override fun onConfirmBotDelete(messageIds: Set<Long>) {
-        val targets = botState.value.videos.filter { it.messageId in messageIds }
+        val targets = (interaction.value.botCatalogResults ?: botState.value.videos).filter { it.messageId in messageIds }
+        val deletedScope = BotRuntime.catalogScopeId()
+        val missingPolicy = interaction.value.playlistMissingItemPolicy
         if (targets.isEmpty()) {
             interaction.update { it.copy(pendingBotDelete = null) }
             notice("봇 목록이 바뀌어 선택한 항목을 찾지 못했어요. 목록을 확인해 주세요.", true)
@@ -2541,6 +3285,10 @@ class AppController(
         BotRuntime.removeVideos(appContext, targetIds) { error ->
             controllerScope.launch {
                 if (error == null) {
+                    if (deletedScope != null) mutatePlaylists {
+                        targets.forEach { playlistStore.markSourceDeleted(playlistMedia(it, deletedScope), missingPolicy) }
+                    }
+                    interaction.update { input -> input.copy(botCatalogResults = input.botCatalogResults?.filterNot { it.messageId in targetIds }) }
                     interaction.update { it.copy(botVideoTagsOverrides = it.botVideoTagsOverrides - targetIds) }
                     val rows = applyBotTagOverrides(botState.value.videos.filterNot { it.messageId in targetIds }, interaction.value.botVideoTagsOverrides)
                     updateBotQuery(interaction.value.botQuery.withAvailableTags(rows.map(BotVideo::tags)), rows)
@@ -2625,12 +3373,13 @@ class AppController(
     private fun notificationsAllowed() = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     private fun queueItem(result: AudioResult) = QueueItemUi(
         key = "local:${canonicalPath(result.path)}", title = result.name, artworkPath = result.artworkPath,
-        sourceKind = PlaybackSource.LOCAL_AUDIO, localAudioPath = result.path,
+        sourceKind = PlaybackSource.LOCAL_AUDIO, localAudioPath = result.path, libraryId = result.libraryId,
     )
     private fun queueItem(video: BotVideo) = QueueItemUi(
-        key = "bot:${video.chatId}:${video.messageId}", title = video.displayName,
+        key = BotRuntime.catalogScopeId()?.let { "bot:$it:${video.chatId}:${video.messageId}" }
+            ?: "bot:${video.chatId}:${video.messageId}", title = video.displayName,
         artworkPath = video.thumbnailPath, artworkBase64 = video.thumbnailBase64,
-        sourceKind = PlaybackSource.BOT, botMessageId = video.messageId, botChatId = video.chatId, botFileId = video.fileId,
+        sourceKind = PlaybackSource.BOT, botMessageId = video.messageId, botChatId = video.chatId, botFileId = video.fileId, botScopeId = BotRuntime.catalogScopeId(),
     )
     private fun queueItem(stream: StreamingState) = QueueItemUi(
         key = sourceKey(stream), title = stream.title, artworkPath = stream.artworkPath, artworkBase64 = stream.artworkBase64,
@@ -2706,6 +3455,19 @@ private data class InteractionState(
     val queueResumeIndex: Int = 0,
     /** An explicit play waiting on the continue/restart question; transient interaction state. */
     val resumePrompt: ResumePrompt? = null,
+    val playlists: List<SavedPlaylist> = emptyList(),
+    val selectedPlaylistId: String? = null,
+    val playlistItems: List<PlaylistItemUi> = emptyList(),
+    val playlistPickerVisible: Boolean = false,
+    val playlistsLoading: Boolean = true,
+    val playlistStartMode: PlaylistStartMode = PlaylistStartMode.Restart,
+    val playlistMissingItemPolicy: PlaylistMissingItemPolicy = PlaylistMissingItemPolicy.KeepUnavailable,
+    val botCatalogResults: List<BotVideo>? = null,
+    val playlistSelectedEntryIds: Set<String> = emptySet(),
+    val playlistReordering: Boolean = false,
+    val playlistDialog: PlaylistDialog? = null,
+    val playlistItemPickerVisible: Boolean = false,
+    val playlistSaving: Boolean = false,
 ) {
     fun snapshot(
         conversion: ConversionState,
@@ -2716,7 +3478,14 @@ private data class InteractionState(
         paused: PausedDisplay = PausedDisplay(null, -1),
     ) = AppUiState(
         pausedDisplay = paused.stream, pausedEntryIndex = paused.entryIndex,
-        resumePrompt = resumePrompt,        bot = bot.copy(videos = applyBotTagOverrides(bot.videos, botVideoTagsOverrides)),
+        resumePrompt = resumePrompt,
+        playlists = playlists, selectedPlaylistId = selectedPlaylistId, playlistItems = playlistItems,
+        playlistPickerVisible = playlistPickerVisible, playlistsLoading = playlistsLoading,
+        playlistStartMode = playlistStartMode, playlistMissingItemPolicy = playlistMissingItemPolicy,
+        playlistSelectedEntryIds = playlistSelectedEntryIds, playlistReordering = playlistReordering,
+        playlistDialog = playlistDialog, playlistItemPickerVisible = playlistItemPickerVisible,
+        playlistSaving = playlistSaving,
+        bot = bot.copy(videos = applyBotTagOverrides(botCatalogResults ?: bot.videos, botVideoTagsOverrides)),
         libraryTagVocabulary = tagVocabulary(history.map(AudioResult::tags)),
         botTagVocabulary = tagVocabulary(bot.videos.map { video -> botVideoTagsOverrides[video.messageId] ?: video.tags }),
         allTagVocabulary = tagVocabulary(history.map(AudioResult::tags), bot.videos.map { video -> botVideoTagsOverrides[video.messageId] ?: video.tags }),

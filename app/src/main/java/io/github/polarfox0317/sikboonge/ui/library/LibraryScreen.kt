@@ -39,7 +39,8 @@ import io.github.polarfox0317.sikboonge.canonicalAudioPath
 import io.github.polarfox0317.sikboonge.ui.components.ConfirmDeleteDialog
 import io.github.polarfox0317.sikboonge.ui.components.DownloadProgressCard
 import io.github.polarfox0317.sikboonge.ui.components.EmptyState
-import io.github.polarfox0317.sikboonge.ui.components.ListControls
+import io.github.polarfox0317.sikboonge.ui.components.ListQueryControls
+import io.github.polarfox0317.sikboonge.ui.components.ListSearchControl
 import io.github.polarfox0317.sikboonge.ui.components.MediaCard
 import io.github.polarfox0317.sikboonge.ui.components.MediaCardActions
 import io.github.polarfox0317.sikboonge.ui.components.MediaMenuItem
@@ -79,7 +80,7 @@ internal fun LibraryScreen(
     val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
     val gridPadding = PaddingValues(
         start = contentPadding.calculateStartPadding(direction) + horizontalPadding,
-        top = contentPadding.calculateTopPadding() + AppDimens.itemSpacing,
+        top = AppDimens.itemSpacing,
         end = contentPadding.calculateEndPadding(direction) + horizontalPadding,
         bottom = contentPadding.calculateBottomPadding() + AppDimens.itemSpacing,
     )
@@ -109,7 +110,38 @@ internal fun LibraryScreen(
             }
         }.sortLibraryRows(state.libraryQuery.sortKey, state.libraryQuery.ascending)
     }
-    Box(modifier.fillMaxSize().consumeWindowInsets(contentPadding)) {
+    Column(
+        modifier.fillMaxSize()
+            .consumeWindowInsets(contentPadding)
+            .padding(top = contentPadding.calculateTopPadding()),
+    ) {
+        if (allLibraryRows.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(
+                    start = contentPadding.calculateStartPadding(direction) + horizontalPadding,
+                    end = contentPadding.calculateEndPadding(direction) + horizontalPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+            ) {
+                ListSearchControl(
+                    query = state.libraryQuery,
+                    onQueryChange = actions::onLibraryQueryChanged,
+                    placeholder = "\uBCF4\uAD00\uD568 \uAC80\uC0C9",
+                    tagPrefix = "library",
+                    modifier = Modifier.fillMaxWidth().padding(top = AppDimens.itemSpacing),
+                )
+                ListQueryControls(
+                    query = state.libraryQuery,
+                    onQueryChange = actions::onLibraryQueryChanged,
+                    layout = state.libraryLayout,
+                    onLayoutChange = { actions.onLayoutChanged(Destination.Library, it) },
+                    tagPrefix = "library",
+                    modifier = Modifier.fillMaxWidth(),
+                    tagVocabulary = state.libraryTagVocabulary,
+                )
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
         LazyVerticalGrid(
         columns = GridCells.Adaptive(minimumColumnWidth),
         state = gridState,
@@ -118,20 +150,6 @@ internal fun LibraryScreen(
         horizontalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
         verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
     ) {
-        if (allLibraryRows.isNotEmpty()) {
-            item(key = "listControls", span = { GridItemSpan(maxLineSpan) }) {
-                ListControls(
-                    query = state.libraryQuery,
-                    onQueryChange = actions::onLibraryQueryChanged,
-                    layout = state.libraryLayout,
-                    onLayoutChange = { actions.onLayoutChanged(Destination.Library, it) },
-                    placeholder = "\uBCF4\uAD00\uD568 \uAC80\uC0C9",
-                    tagPrefix = "library",
-                    modifier = Modifier.fillMaxWidth(),
-                    tagVocabulary = state.libraryTagVocabulary,
-                )
-            }
-        }
         if (allLibraryRows.isEmpty()) {
             item(key = "library_empty", span = { GridItemSpan(maxLineSpan) }) {
                 EmptyState(
@@ -182,7 +200,8 @@ internal fun LibraryScreen(
                     .testTag(if (state.selectionMode) "librarySelect_${result.name}" else "libraryResult_${result.name}")
                     .semantics { if (state.selectionMode) contentDescription = "\uC624\uB514\uC624 \uC120\uD0DD: ${result.name}" }
                 val menuItems = listOf(
-                    MediaMenuItem("\uC7AC\uC0DD\uBAA9\uB85D\uC5D0 \uCD94\uAC00", R.drawable.ic_playlist_add, onClick = { actions.onAddToQueue(result) }, testTag = "libraryAddToQueue"),
+                    MediaMenuItem("재생목록에 추가", R.drawable.ic_playlist_add, onClick = { actions.onRequestAddAudioToPlaylist(listOf(result)) }, testTag = "libraryAddToPlaylist"),
+                    MediaMenuItem("재생 대기열에 추가", R.drawable.ic_playlist_add, onClick = { actions.onAddToQueue(result) }, testTag = "libraryAddToQueue"),
                     MediaMenuItem("\uD30C\uC77C \uC774\uB984 \uC218\uC815", R.drawable.ic_media_edit, onClick = { editingPath = result.path }, testTag = "libraryTitleEdit_${result.name}"),
                     MediaMenuItem("\uD0DC\uADF8 \uD3B8\uC9D1", R.drawable.ic_tag, onClick = { editingTagPath = result.path }, testTag = "libraryTagEdit_${result.name}"),
                     MediaMenuItem("\uB2E4\uB978 \uC571\uC73C\uB85C \uC7AC\uC0DD", R.drawable.ic_media_external, onClick = { actions.onExternalPlayAudio(result) }, testTag = "audioExternalPlay"),
@@ -248,11 +267,11 @@ internal fun LibraryScreen(
             state = gridState,
             enabled = !state.selectionMode,
             onJump = onScrollJump,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(
-                end = contentPadding.calculateEndPadding(direction) + 16.dp,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(
                 bottom = contentPadding.calculateBottomPadding() + 16.dp,
             ),
         )
+        }
     }
     state.pendingLibraryDelete?.takeIf { it.isNotEmpty() }?.let { targets ->
         ConfirmDeleteDialog(targets.size, { actions.onConfirmLibraryDelete(targets) }, { actions.onRequestLibraryDelete(emptyList()) })

@@ -74,6 +74,35 @@ internal fun ListControls(
     modifier: Modifier = Modifier,
     tagVocabulary: List<String> = emptyList(),
 ) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing)) {
+        ListSearchControl(
+            query = query,
+            onQueryChange = onQueryChange,
+            placeholder = placeholder,
+            tagPrefix = tagPrefix,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ListQueryControls(
+            query = query,
+            onQueryChange = onQueryChange,
+            layout = layout,
+            onLayoutChange = onLayoutChange,
+            tagPrefix = tagPrefix,
+            modifier = Modifier.fillMaxWidth(),
+            tagVocabulary = tagVocabulary,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ListSearchControl(
+    query: ListQuery,
+    onQueryChange: (ListQuery) -> Unit,
+    placeholder: String,
+    tagPrefix: String,
+    modifier: Modifier = Modifier,
+) {
     val keyboardController = LocalSoftwareKeyboardController.current
     val searchState = rememberTextFieldState(initialText = query.text)
     val pendingSearchEchoes = remember(searchState) { LinkedHashSet<String>() }
@@ -100,7 +129,7 @@ internal fun ListControls(
             }
         }
     }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing)) {
+    Column(modifier) {
         SearchBar(
             inputField = {
                 EdgeHoldSearchInputField(
@@ -129,6 +158,21 @@ internal fun ListControls(
             onExpandedChange = {},
             modifier = Modifier.fillMaxWidth(),
         ) {}
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ListQueryControls(
+    query: ListQuery,
+    onQueryChange: (ListQuery) -> Unit,
+    layout: ListLayout,
+    onLayoutChange: (ListLayout) -> Unit,
+    tagPrefix: String,
+    modifier: Modifier = Modifier,
+    tagVocabulary: List<String> = emptyList(),
+) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing)) {
         if (tagVocabulary.isNotEmpty()) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

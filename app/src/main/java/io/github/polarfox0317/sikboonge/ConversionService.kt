@@ -27,6 +27,7 @@ data class AudioResult(
     val date: Long,
     val artworkPath: String? = null,
     val tags: List<String> = emptyList(),
+    val libraryId: String = java.util.UUID.randomUUID().toString(),
 )
 data class LibraryDownload(
     val id: Long,
@@ -67,15 +68,26 @@ object AppStore {
     val cancelledDownloadId = MutableStateFlow<Long?>(null)
     @Synchronized fun load(context: Context) {
         val file = File(context.filesDir, "history.json")
-        history.value = try {
+        var migrated = false
+        var migratedJson: JSONArray? = null
+        val loaded = try {
             val json = JSONArray(file.readText())
+            migratedJson = json
+            val seenIds = mutableSetOf<String>()
             (0 until json.length()).map { i -> json.getJSONObject(i).let { row ->
                 val artworkPath = row.optString("artworkPath", "").takeIf(String::isNotBlank)
                     ?.takeIf { AudioArtworkStore.isOwnedArtworkPath(context.filesDir, it) }
+                val storedId = row.optString("libraryId", "")
+                val libraryId = storedId.takeIf { it.isNotBlank() && it !in seenIds }
+                    ?: java.util.UUID.randomUUID().toString().also { migrated = true }
+                if (libraryId != storedId) row.put("libraryId", libraryId)
+                if (!seenIds.add(libraryId)) migrated = true
                 AudioResult(row.getString("path"), row.getString("name"), row.getString("mime"), row.getLong("bytes"), row.getLong("date"), artworkPath,
-                    TagPolicy.normalizeTags(row.optJSONArray("tags")?.let { tags -> (0 until tags.length()).mapNotNull { tags.optString(it, null) } }.orEmpty()))
+                    TagPolicy.normalizeTags(row.optJSONArray("tags")?.let { tags -> (0 until tags.length()).mapNotNull { tags.optString(it, null) } }.orEmpty()), libraryId)
             } }.filter { File(it.path).isFile }
         } catch (_: Exception) { emptyList() }
+        if (migrated) migratedJson?.let { persistLegacyIds(context, it) }
+        history.value = loaded
     }
     @Synchronized fun add(context: Context, result: AudioResult) {
         persist(context, listOf(result) + history.value)
@@ -269,10 +281,14 @@ object AppStore {
         return AppStoreRemovalResult(removedEntries, failures)
     }
     private fun persist(context: Context, updated: List<AudioResult>) {
-        val json = JSONArray().apply { updated.forEach { result -> put(JSONObject().put("path", result.path).put("name", result.name).put("mime", result.mime).put("bytes", result.bytes).put("date", result.date).put("artworkPath", result.artworkPath).put("tags", JSONArray(TagPolicy.normalizeTags(result.tags)))) } }
+        val json = JSONArray().apply { updated.forEach { result -> put(JSONObject().put("path", result.path).put("name", result.name).put("mime", result.mime).put("bytes", result.bytes).put("date", result.date).put("artworkPath", result.artworkPath).put("tags", JSONArray(TagPolicy.normalizeTags(result.tags))).put("libraryId", result.libraryId)) } }
         val temp = File(context.filesDir, "history.tmp").apply { writeText(json.toString()) }
         check(temp.renameTo(File(context.filesDir, "history.json"))) { "저장 목록을 기록할 수 없어요." }
         history.value = updated
+    }
+    private fun persistLegacyIds(context: Context, migrated: JSONArray) {
+        val temp = File(context.filesDir, "history.tmp").apply { writeText(migrated.toString()) }
+        check(temp.renameTo(File(context.filesDir, "history.json"))) { "저장 목록을 기록할 수 없어요." }
     }
 }
 

@@ -143,4 +143,30 @@ interface AppActions {
     fun onExportDiagnostics()
     /** Opens an external helper URL from Bot setup. */
     fun onOpenExternalUrl(url: String)
+    fun onOpenPlaylist(id: String) = Unit
+    fun onClosePlaylist() = Unit
+    fun onCreatePlaylist(name: String) = Unit
+    fun onRenamePlaylist(id: String, name: String) = Unit
+    fun onDeletePlaylist(id: String) = Unit
+    fun onRemovePlaylistEntries(id: String, entryIds: Set<String>) = Unit
+    fun onMovePlaylistEntry(id: String, from: Int, to: Int) = Unit
+    fun onPlayPlaylist(id: String, entryId: String? = null, forceRestart: Boolean = false) = Unit
+    fun onAppendPlaylistToQueue(id: String) = Unit
+    fun onAddPlaylistItems(id: String, libraryIds: Set<String>, botMessageIds: Set<Long>) = Unit
+    fun onRequestAddAudioToPlaylist(results: List<AudioResult>) = Unit
+    fun onRequestAddBotVideosToPlaylist(videos: List<BotVideo>) = Unit
+    fun onChoosePlaylist(id: String) = Unit
+    fun onDismissPlaylistPicker() = Unit
+    fun onPlaylistStartModeChanged(value: PlaylistStartMode) = Unit
+    fun onPlaylistMissingItemPolicyChanged(value: PlaylistMissingItemPolicy) = Unit
+    fun onLoadMoreBotVideos() = Unit
+    fun onRequestCreatePlaylist() = Unit
+    fun onRequestRenamePlaylist(id: String) = Unit
+    fun onRequestDeletePlaylist(id: String) = Unit
+    fun onDismissPlaylistDialog() = Unit
+    fun onTogglePlaylistSelection(entryId: String) = Unit
+    fun onTogglePlaylistReordering() = Unit
+    fun onRequestPlaylistItemPicker() = Unit
+    fun onDismissPlaylistItemPicker() = Unit
+    fun onAppendPlaylistEntryToQueue(id: String, entryId: String) = Unit
 }

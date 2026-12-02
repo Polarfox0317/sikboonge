@@ -39,6 +39,8 @@ import java.util.IdentityHashMap
 /** Test seam for Bot media access; local playback uses the production content resolver. */
 internal object StreamingTestHooks {
     @Volatile var tdlibAccessOverride: TdlibFileAccess? = null
+    @Volatile var bufferingTimeoutMs: Long? = null
+    @Volatile var onServiceCreated: ((StreamingAudioService) -> Unit)? = null
 }
 
 @OptIn(UnstableApi::class)
@@ -82,6 +84,7 @@ class StreamingAudioService : MediaSessionService() {
     private var appliedStartPositionMs = false
     private var pendingStartLocalTitle: String? = null
     private var currentServiceGeneration = 0
+    private var bufferingDeadline: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -159,6 +162,7 @@ class StreamingAudioService : MediaSessionService() {
         }
         createdSession.setMediaButtonPreferences(mediaButtonPreferences())
         addSession(createdSession)
+        StreamingTestHooks.onServiceCreated?.invoke(this)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
@@ -390,6 +394,7 @@ class StreamingAudioService : MediaSessionService() {
         )
 
     private fun startMedia(mediaItemUri: Uri, mimeType: String? = null) {
+        cancelBufferingDeadline()
         val activePlayer = player ?: return
         hasSelectedAudio = false
         appliedStartPositionMs = false
@@ -407,6 +412,7 @@ class StreamingAudioService : MediaSessionService() {
             artworkPath = currentArtworkPath,
             artworkBase64 = currentArtworkBase64,
             serviceGeneration = currentServiceGeneration,
+            positionMs = pendingStartPositionMs.takeIf { it != C.TIME_UNSET } ?: 0L,
         ))
         val itemBuilder = MediaItem.Builder()
             .setUri(mediaItemUri)
@@ -419,6 +425,7 @@ class StreamingAudioService : MediaSessionService() {
         activePlayer.setMediaItem(item)
         activePlayer.prepare()
         activePlayer.play()
+        updateBufferingDeadline(activePlayer)
         mainHandler.removeCallbacks(positionTicker)
         mainHandler.post(positionTicker)
     }
@@ -435,6 +442,7 @@ class StreamingAudioService : MediaSessionService() {
                 appliedStartPositionMs = false
             }
             activePlayer.play()
+            updateBufferingDeadline(activePlayer)
             schedulePositionTicker()
             return
         }
@@ -479,6 +487,7 @@ class StreamingAudioService : MediaSessionService() {
 
     private fun stopPlayback() {
         if (terminalShutdown) return
+        cancelBufferingDeadline()
         terminalShutdown = true
         pendingStartPositionMs = C.TIME_UNSET
         pendingStartLocalTitle = null
@@ -503,6 +512,7 @@ class StreamingAudioService : MediaSessionService() {
     }
 
     private fun releasePlaybackResources() {
+        cancelBufferingDeadline()
         clearSystemArtworkSource()
         mediaSessionScope?.cancel()
         mediaSessionScope = null
@@ -517,13 +527,20 @@ class StreamingAudioService : MediaSessionService() {
     }
 
     private fun fail(message: String) {
+        cancelBufferingDeadline()
+        val failedState = StreamPlayback.state.value
         clearSystemArtworkSource()
-        player?.apply { stop(); clearMediaItems() }
+        replacingMediaSource = true
+        try {
+            player?.apply { stop(); clearMediaItems() }
+        } finally {
+            replacingMediaSource = false
+        }
         releaseBotLease()
         mainHandler.removeCallbacks(positionTicker)
         hasSelectedAudio = false
         StreamPlayback.publish(
-            StreamPlayback.state.value.copy(
+            failedState.copy(
                 resolving = false,
                 playing = false,
                 buffering = false,
@@ -534,12 +551,39 @@ class StreamingAudioService : MediaSessionService() {
         stopSelf()
     }
 
+    /** A single deadline per buffering episode; a silent loader cannot keep the UI busy forever. */
+    private fun updateBufferingDeadline(activePlayer: ExoPlayer) {
+        if (activePlayer.playbackState != Player.STATE_BUFFERING || !activePlayer.playWhenReady) {
+            cancelBufferingDeadline()
+            return
+        }
+        if (bufferingDeadline != null) return
+        val selectedBot = currentBotFileId
+        val selectedLocal = currentLocalAudioPath
+        val deadline = Runnable {
+            bufferingDeadline = null
+            if (player !== activePlayer || terminalShutdown || selectedBot != currentBotFileId ||
+                selectedLocal != currentLocalAudioPath || !activePlayer.playWhenReady ||
+                activePlayer.playbackState != Player.STATE_BUFFERING ||
+                !ownsPublishedSource(StreamPlayback.state.value)) return@Runnable
+            fail("재생 준비가 지연되고 있어요. 잠시 후 다시 시도해 주세요.")
+        }
+        bufferingDeadline = deadline
+        mainHandler.postDelayed(deadline, StreamingTestHooks.bufferingTimeoutMs ?: BUFFERING_TIMEOUT_MS)
+    }
+
+    private fun cancelBufferingDeadline() {
+        bufferingDeadline?.let(mainHandler::removeCallbacks)
+        bufferingDeadline = null
+    }
+
     private fun publishPlayerState(activePlayer: ExoPlayer?) {
         if (activePlayer == null) return
         val previous = StreamPlayback.state.value
         if (!ownsPublishedSource(previous)) return
         val duration = activePlayer.duration.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
         val position = when {
+            !appliedStartPositionMs && pendingStartPositionMs != C.TIME_UNSET -> pendingStartPositionMs
             duration > 0L && activePlayer.playbackState == Player.STATE_ENDED -> duration
             duration > 0L -> activePlayer.currentPosition.coerceIn(0L, duration)
             else -> activePlayer.currentPosition.coerceAtLeast(0L)
@@ -597,6 +641,7 @@ class StreamingAudioService : MediaSessionService() {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (!ownsPublishedSource(StreamPlayback.state.value)) return
             val activePlayer = player ?: return
+            updateBufferingDeadline(activePlayer)
             if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
                 // Apply the resume position before any state publication can report 0 ms.
                 if (playbackState == Player.STATE_READY) applyPendingStartPosition(activePlayer)
@@ -641,6 +686,7 @@ class StreamingAudioService : MediaSessionService() {
 
         override fun onEvents(eventPlayer: Player, events: Player.Events) {
             if (!ownsPublishedSource(StreamPlayback.state.value)) return
+            player?.let(::updateBufferingDeadline)
             if (events.contains(Player.EVENT_POSITION_DISCONTINUITY)) {
                 publishPlayerState(player)
             }
@@ -804,7 +850,8 @@ class StreamingAudioService : MediaSessionService() {
         }
     }
 
-    override fun onDestroy() {
+    /** The same shutdown routine serves actual destruction and deterministic lifecycle tests. */
+    internal fun releaseForServiceShutdown() {
         // A teardown queued by this instance must not run against the next instance's player.
         stopGeneration++
         val ownsActiveStream = !terminalShutdown && ownsPublishedSource(StreamPlayback.state.value)
@@ -815,11 +862,15 @@ class StreamingAudioService : MediaSessionService() {
                 resolving = false,
                 playing = false,
                 buffering = false,
-                ready = false,
+                ready = StreamPlayback.state.value.error == null,
                 serviceDetached = true,
             ))
         }
         releaseBotLease()
+    }
+
+    override fun onDestroy() {
+        releaseForServiceShutdown()
         super.onDestroy()
     }
 
@@ -852,6 +903,7 @@ class StreamingAudioService : MediaSessionService() {
         internal const val EXTRA_ARTWORK_PATH = "artwork_path"
         internal const val EXTRA_ARTWORK_BASE64 = "artwork_base64"
         private const val POSITION_UPDATE_MS = 250L
+        private const val BUFFERING_TIMEOUT_MS = 60_000L
         private const val SEEK_INCREMENT_MS = 10_000L
         private const val MIN_STREAM_BUFFER_MS = 5_000
         private const val MAX_STREAM_BUFFER_MS = 30_000

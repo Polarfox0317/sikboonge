@@ -13,6 +13,7 @@ sealed interface Destination {
     data object Bot : Destination
     data object Convert : Destination
     data object Library : Destination
+    data object Playlists : Destination
     data object Settings : Destination
 }
 
@@ -21,6 +22,12 @@ sealed interface SettingsPage {
     data object Root : SettingsPage
     data object Licenses : SettingsPage
     data class LicenseDetail(val id: String) : SettingsPage
+}
+
+sealed interface PlaylistDialog {
+    data object Create : PlaylistDialog
+    data class Rename(val playlistId: String) : PlaylistDialog
+    data class Delete(val playlistId: String) : PlaylistDialog
 }
 
 /**
@@ -44,6 +51,10 @@ data class QueueItemUi(
     /** New occurrences get their own id; callers that re-resolve an existing row pass it explicitly. */
     val entryId: String = java.util.UUID.randomUUID().toString(),
     val botFileId: Int? = null,
+    val libraryId: String? = null,
+    val botScopeId: String? = null,
+    val originPlaylistId: String? = null,
+    val originEntryId: String? = null,
 )
 
 /**
@@ -122,6 +133,18 @@ data class ResumePrompt(
      * starting over. Nothing is started until the choice is made.
      */
     val resumePrompt: ResumePrompt? = null,
+    val playlists: List<SavedPlaylist> = emptyList(),
+    val selectedPlaylistId: String? = null,
+    val playlistItems: List<PlaylistItemUi> = emptyList(),
+    val playlistPickerVisible: Boolean = false,
+    val playlistsLoading: Boolean = true,
+    val playlistStartMode: PlaylistStartMode = PlaylistStartMode.Restart,
+    val playlistMissingItemPolicy: PlaylistMissingItemPolicy = PlaylistMissingItemPolicy.KeepUnavailable,
+    val playlistSelectedEntryIds: Set<String> = emptySet(),
+    val playlistReordering: Boolean = false,
+    val playlistDialog: PlaylistDialog? = null,
+    val playlistItemPickerVisible: Boolean = false,
+    val playlistSaving: Boolean = false,
 ) {
     /** A paused session is shown only when its shim names a queue row that still exists. */
     private val separatedPause: Boolean

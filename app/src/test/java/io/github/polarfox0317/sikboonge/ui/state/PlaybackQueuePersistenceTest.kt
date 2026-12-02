@@ -142,6 +142,49 @@ class PlaybackQueueSnapshotCodecTest {
         assertEquals("entry-a2", decoded.pausedEntryId)
     }
 
+    @Test fun v3RoundTripsLibraryBotAndPlaylistOrigins() {
+        val row = localRow("/data/a.m4a").copy(
+            libraryId = "library-a",
+            originPlaylistId = "playlist-a",
+            originEntryId = "playlist-entry-a",
+        )
+        val bot = botRow(4).copy(botScopeId = "scope-a", originPlaylistId = "playlist-a", originEntryId = "playlist-entry-b")
+        val saved = session(listOf(row, bot))
+        val decoded = requireNotNull(PlaybackQueueSnapshotCodec.decode(PlaybackQueueSnapshotCodec.encode(saved)))
+        assertEquals(saved, decoded)
+        assertEquals("library-a", decoded.rows[0].libraryId)
+        assertEquals("scope-a", decoded.rows[1].botScopeId)
+        assertEquals("playlist-entry-b", decoded.rows[1].originEntryId)
+    }
+
+    @Test fun v2CheckpointReadsWithNewIdentityFieldsUnset() {
+        val v2 = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+            java.io.ByteArrayOutputStream().use { buffer ->
+                java.io.DataOutputStream(buffer).use { out ->
+                    out.writeInt(2)
+                    out.writeInt(1)
+                    out.writeUTF("entry-v2"); out.writeUTF("bot:7:9"); out.writeUTF("old title"); out.writeUTF("BOT")
+                    out.writeBoolean(false); out.writeLong(9L); out.writeLong(7L); out.writeInt(90); out.writeBoolean(false)
+                    out.writeBoolean(true); out.writeUTF("bot:7:9")
+                    out.writeBoolean(true); out.writeUTF("bot:7:9")
+                    out.writeBoolean(true); out.writeUTF("bot:7:9")
+                    out.writeLong(1_000L); out.writeLong(2_000L); out.writeBoolean(false); out.writeBoolean(false)
+                    out.writeBoolean(true); out.writeUTF("entry-v2")
+                    out.writeBoolean(true); out.writeUTF("entry-v2")
+                    out.writeBoolean(true); out.writeUTF("entry-v2")
+                }
+                buffer.toByteArray()
+            },
+        )
+        val decoded = requireNotNull(PlaybackQueueSnapshotCodec.decode(v2))
+        assertEquals("entry-v2", decoded.rows.single().entryId)
+        assertNull(decoded.rows.single().libraryId)
+        assertNull(decoded.rows.single().botScopeId)
+        assertNull(decoded.rows.single().originPlaylistId)
+        assertNull(decoded.rows.single().originEntryId)
+        assertEquals("entry-v2", decoded.pausedEntryId)
+    }
+
     private fun serializedRow(source: String): ByteArray = java.io.ByteArrayOutputStream().use { buffer ->
         java.io.DataOutputStream(buffer).use { out ->
             out.writeUTF("entry-serialized")

@@ -44,6 +44,16 @@ internal enum class ReconnectStart {
     UNAVAILABLE,
 }
 
+/** Offline tests can stall resolution without using account credentials or the Telegram network. */
+internal fun interface BotPlaybackResolver {
+    fun resolve(context: Context, video: BotVideo, onFailure: (String) -> Unit, onResolved: (BotVideo) -> Unit)
+}
+
+internal object BotPlaybackTestHooks {
+    @Volatile var resolver: BotPlaybackResolver? = null
+    @Volatile var resolutionTimeoutMs: Long? = null
+}
+
 /**
  * Staged native Bot API session. This is a bot-token MTProto client, not a user-phone login and not
  * the HTTP Bot API getFile path. Copy into app source only together with the integration notes.
@@ -78,6 +88,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     @Volatile private var botUsername: String? = null
     @Volatile private var botDisplayName: String? = null
     @Volatile private var botUserId = 0L
+    @Volatile private var legacyCatalogImportAllowed = true
+    private var catalogRequestGeneration = 0L
     private val chatTypes = mutableMapOf<Long, TdApi.ChatType>()
     private val files = mutableMapOf<Int, TdApi.File>()
     private val videos = linkedMapOf<Long, BotVideo>()
@@ -98,6 +110,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     private data class CachedPrivateState(
         val pairedUserId: Long,
         val pairedChatId: Long,
+        val botUserId: Long,
+        val botTokenFingerprint: String?,
         val tombstones: Set<BotMessageKey>,
         val videos: List<BotVideo>,
     )
@@ -119,6 +133,135 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     private var closingGeneration = 0L
     private var closingClearAccount = false
     private var pendingReconnectContext: Context? = null
+
+    /** Stable opaque key; it contains no token, hash, or other credential text. */
+    fun catalogScopeId(): String? = synchronized(lock) {
+        val identity = botUserId.takeIf { it > 0L }
+            ?: credentials?.token?.substringBefore(':')?.toLongOrNull()?.takeIf { it > 0L }
+        scopeId(identity, pairedUserId, pairedChatId)
+    }
+
+    private fun scopeId(botId: Long?, pairedId: Long, chatId: Long): String? {
+        if (botId == null || pairedId <= 0L || chatId <= 0L) return null
+        val bytes = "$botId:$pairedId:$chatId".toByteArray(Charsets.UTF_8)
+        return java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    /** Caller must use an IO thread: the first call performs strict legacy migration. */
+    fun catalogVideo(context: Context, scopeId: String, chatId: Long, messageId: Long): BotVideo? {
+        if (scopeId.isBlank() || scopeId != catalogScopeId()) return null
+        val row = BotPrivateStore(context.applicationContext).catalogVideo(scopeId, chatId, messageId, legacyCatalogImportAllowed)
+        return row.takeIf { scopeId == catalogScopeId() }
+    }
+
+    /** Caller must use an IO thread. This returns every row in the selected account catalog. */
+    fun catalogVideos(context: Context, scopeId: String): List<BotVideo> {
+        if (scopeId.isBlank() || scopeId != catalogScopeId()) return emptyList()
+        val rows = BotPrivateStore(context.applicationContext).catalogVideos(scopeId, legacyCatalogImportAllowed)
+        return rows.takeIf { scopeId == catalogScopeId() }.orEmpty()
+    }
+
+    fun isCatalogDeleted(context: Context, scopeId: String, chatId: Long, messageId: Long): Boolean {
+        if (scopeId.isBlank() || scopeId != catalogScopeId()) return false
+        val deleted = BotPrivateStore(context.applicationContext).isCatalogDeleted(scopeId, chatId, messageId, legacyCatalogImportAllowed)
+        return deleted && scopeId == catalogScopeId()
+    }
+
+    /** Caller must use an IO thread; writes the catalog row after migration and before returning. */
+    fun setCatalogVideoTags(context: Context, chatId: Long, messageId: Long, tags: List<String>): BotVideo? {
+        val scope = catalogScopeId() ?: return null
+        val updated = BotPrivateStore(context.applicationContext)
+            .setCatalogVideoTags(scope, chatId, messageId, tags, legacyCatalogImportAllowed) ?: return null
+        if (scope != catalogScopeId()) return null
+        publish {
+            if (scope != catalogScopeId()) return@publish this
+            synchronized(lock) {
+                BotRuntime.videos[messageId]?.takeIf { it.chatId == chatId }?.let { BotRuntime.videos[messageId] = it.copy(tags = updated.tags) }
+            }
+            copy(videos = this.videos.map { row ->
+                if (row.chatId == chatId && row.messageId == messageId) row.copy(tags = updated.tags) else row
+            })
+        }
+        return updated.takeIf { scope == catalogScopeId() }
+    }
+
+    /** IO entrypoint for local tag edits, including rows that are outside the loaded inbox page. */
+    fun setVideoTags(context: Context, chatId: Long, messageId: Long, tags: List<String>): BotVideo? =
+        setCatalogVideoTags(context, chatId, messageId, tags)
+
+    /** Loads the next catalog page on the bot IO executor and publishes it into [state]. */
+    fun loadMoreCatalog(context: Context) {
+        val current = state.value
+        if (current.catalogLoading || !current.catalogHasMore) return
+        loadCatalogPage(context.applicationContext, reset = false)
+    }
+
+    private fun loadInitialCatalog(context: Context) = loadCatalogPage(context.applicationContext, reset = true)
+
+    private fun loadCatalogPage(context: Context, reset: Boolean) {
+        val scope = catalogScopeId() ?: return
+        val allowLegacyImport = legacyCatalogImportAllowed
+        val request = synchronized(lock) {
+            val current = mutableState.value
+            if (!reset && (current.catalogLoading || !current.catalogHasMore)) return
+            val offset = if (reset) 0 else current.videos.size
+            if (reset) catalogRequestGeneration++
+            mutableState.value = current.copy(catalogLoading = true, error = null)
+            catalogRequestGeneration to offset
+        }
+        io.execute {
+            val result = runCatching { BotPrivateStore(context).catalogPageWithMore(scope, request.second, CATALOG_PAGE_SIZE, allowLegacyImport) }
+            publish {
+                if (catalogRequestGeneration != request.first || catalogScopeId() != scope) return@publish this
+                val page = result.getOrNull()
+                if (page == null) copy(catalogLoading = false, error = "Could not load the saved bot video catalog.")
+                else {
+                    synchronized(lock) {
+                        page.first.forEach { row ->
+                            val key = BotMessageKey(row.chatId, row.messageId)
+                            if (!isMessageBlockedLocked(key)) {
+                                val current = BotRuntime.videos[row.messageId]
+                                when {
+                                    current?.chatId != row.chatId -> BotRuntime.videos[row.messageId] = row
+                                    current != null && row.messageId in restoredVideoMessages -> {
+                                        val sameMedia = if (current.remoteFileId.isNotBlank() && row.remoteFileId.isNotBlank()) {
+                                            current.remoteFileId == row.remoteFileId
+                                        } else current.fileId == row.fileId
+                                        if (sameMedia) {
+                                            BotRuntime.videos[row.messageId] = row.mergeThumbnailMetadata(current).copy(
+                                                fileId = current.fileId,
+                                                needsForward = current.needsForward,
+                                            )
+                                        } else {
+                                            BotRuntime.videos[row.messageId] = row
+                                            restoredVideoMessages.remove(row.messageId)
+                                        }
+                                    }
+                                    else -> BotRuntime.videos[row.messageId] = row.mergeThumbnailMetadata(current)
+                                }
+                            }
+                        }
+                    }
+                    val pageRows = page.first.map { row ->
+                        BotRuntime.videos[row.messageId]?.takeIf { it.chatId == row.chatId } ?: row
+                    }
+                    val merged = if (reset) pageRows else {
+                        (videos + pageRows).distinctBy { BotMessageKey(it.chatId, it.messageId) }
+                    }.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId })
+                    copy(videos = merged, catalogHasMore = page.second, catalogLoading = false)
+                }
+            }
+        }
+    }
+
+    private fun persistCatalogVideo(context: Context, video: BotVideo) {
+        val scope = catalogScopeId() ?: return
+        BotPrivateStore(context.applicationContext).upsertCatalogVideo(scope, video, legacyCatalogImportAllowed)
+    }
+
+    private fun tokenFingerprint(token: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     /** Call when the app returns to the foreground; this does not start an always-on service. */
     fun setup(context: Context) {
@@ -156,8 +299,10 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             CachedPrivateState(
                 store.pairedUserId,
                 store.pairedChatId,
+                store.botUserId,
+                store.botTokenFingerprint,
                 tombstones,
-                BotInboxRecoveryPolicy.restoreRows(store.videos, tombstones, MAX_LISTED_VIDEOS),
+                BotInboxRecoveryPolicy.restoreRows(store.videos, tombstones, INITIAL_CATALOG_PAGE),
             )
         }.getOrNull() ?: return
         val hasPairing = restored.pairedUserId > 0L && restored.pairedChatId > 0L
@@ -186,8 +331,10 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             CachedPrivateState(
                 store.pairedUserId,
                 store.pairedChatId,
+                store.botUserId,
+                store.botTokenFingerprint,
                 tombstones,
-                BotInboxRecoveryPolicy.restoreRows(store.videos, tombstones, MAX_LISTED_VIDEOS),
+                BotInboxRecoveryPolicy.restoreRows(store.videos, tombstones, INITIAL_CATALOG_PAGE),
             )
         }.getOrNull()
         val snapshot = synchronized(lock) {
@@ -195,6 +342,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 credentials = null
                 pairedUserId = restored.pairedUserId
                 pairedChatId = restored.pairedChatId
+                botUserId = restored.botUserId
+                legacyCatalogImportAllowed = true
                 tombstonedMessages.clear()
                 tombstonedMessages.addAll(restored.tombstones)
                 videos.clear()
@@ -226,6 +375,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 needsReconnect = !unreadable && snapshot.first,
             ).let(BotInboxRecoveryPolicy::initialStateLoaded)
         }
+        if (catalogScopeId() != null) loadInitialCatalog(context)
     }
 
     fun connect(context: Context, value: BotCredentials) {
@@ -240,18 +390,53 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 publish { copy(error = "봇 재생과 저장을 중지한 뒤 다시 연결해 주세요.") }
                 return@execute
             }
-            if (!closeClient(app, clearAccount = credentials != null && credentials != value)) return@execute
+            val switchingAccount = credentials != null && credentials != value
+            if (switchingAccount) {
+                try {
+                    val store = BotPrivateStore(app)
+                    val owner = catalogScopeId() ?: scopeId(
+                        store.botUserId.takeIf { it > 0L }
+                            ?: credentials?.token?.substringBefore(':')?.toLongOrNull(),
+                        store.pairedUserId,
+                        store.pairedChatId,
+                    )
+                    if (owner != null) store.migrateLegacyCatalog(owner)
+                    else if (store.videos.isNotEmpty() || store.deletedMessageKeys.isNotEmpty()) {
+                        throw IllegalStateException("The legacy bot catalog has no verified account scope.")
+                    }
+                } catch (_: Exception) {
+                    publish { copy(error = "Could not preserve the previous bot catalog before switching accounts.") }
+                    return@execute
+                }
+            }
+            if (!closeClient(app, clearAccount = switchingAccount)) return@execute
             connectInternal(app, value, persistCredentials = true)
         }
     }
 
     private fun connectInternal(context: Context, value: BotCredentials, persistCredentials: Boolean) {
+        synchronized(lock) {
+            catalogRequestGeneration++
+            mutableState.value = mutableState.value.copy(catalogLoading = false, catalogHasMore = false)
+        }
         var setupComplete = false
         try {
-            if (persistCredentials) BotCredentialsStore(context).save(value)
             val stateStore = BotPrivateStore(context)
-            val restoredTombstones = stateStore.deletedMessageKeys
-            val persistedVideos = BotInboxRecoveryPolicy.restoreRows(stateStore.videos, restoredTombstones, MAX_LISTED_VIDEOS)
+            val storedFingerprint = stateStore.botTokenFingerprint
+            val accountMatchesStoredCatalog = storedFingerprint == null || storedFingerprint == tokenFingerprint(value.token)
+            if (!accountMatchesStoredCatalog) {
+                val previousBotId = stateStore.botUserId.takeIf { it > 0L }
+                    ?: credentials?.token?.substringBefore(':')?.toLongOrNull()
+                val previousScope = scopeId(previousBotId, stateStore.pairedUserId, stateStore.pairedChatId)
+                if (previousScope != null) stateStore.migrateLegacyCatalog(previousScope)
+            }
+            if (persistCredentials) BotCredentialsStore(context).save(value)
+            legacyCatalogImportAllowed = accountMatchesStoredCatalog
+            val restoredTombstones = if (accountMatchesStoredCatalog) stateStore.deletedMessageKeys else emptySet()
+            val restoredBotUserId = stateStore.botUserId.takeIf { accountMatchesStoredCatalog } ?: 0L
+            val persistedVideos = if (accountMatchesStoredCatalog) {
+                BotInboxRecoveryPolicy.restoreRows(stateStore.videos, restoredTombstones, INITIAL_CATALOG_PAGE)
+            } else emptyList()
             val sameAccountCachedVideos = synchronized(lock) {
                 if (credentials == value && pairedChatId > 0L && pairedChatId == stateStore.pairedChatId) {
                     videos.values.toList()
@@ -260,9 +445,9 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 }
             }
             val restoredVideos = persistedVideos.ifEmpty {
-                BotInboxRecoveryPolicy.restoreRows(sameAccountCachedVideos, restoredTombstones, MAX_LISTED_VIDEOS)
+                BotInboxRecoveryPolicy.restoreRows(sameAccountCachedVideos, restoredTombstones, INITIAL_CATALOG_PAGE)
             }
-            setupComplete = stateStore.pairedUserId > 0L && stateStore.pairedChatId > 0L
+            setupComplete = accountMatchesStoredCatalog && stateStore.pairedUserId > 0L && stateStore.pairedChatId > 0L
             val dataRoot = ownRoot(context)
             File(dataRoot, "tdlib").mkdirs()
             File(dataRoot, "files").mkdirs()
@@ -271,8 +456,9 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 pendingNonce = stateStore.pendingNonce.takeIf {
                     it != null && System.currentTimeMillis() - stateStore.pendingCreatedMs in 0..PAIRING_NONCE_TTL_MS
                 }
-                pairedUserId = stateStore.pairedUserId
-                pairedChatId = stateStore.pairedChatId
+                pairedUserId = stateStore.pairedUserId.takeIf { accountMatchesStoredCatalog } ?: 0L
+                pairedChatId = stateStore.pairedChatId.takeIf { accountMatchesStoredCatalog } ?: 0L
+                botUserId = restoredBotUserId
                 tombstonedMessages.clear()
                 tombstonedMessages.addAll(restoredTombstones)
                 pendingDeletions.clear()
@@ -298,7 +484,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 connectionHasBeenReady = false
                 connectionIsReady = false
             }
-            publish { BotInboxRecoveryPolicy.connectingState(this, setupComplete, restoredVideos).copy(needsReconnect = false) }
+            publish { BotInboxRecoveryPolicy.connectingState(this, setupComplete, restoredVideos).copy(needsReconnect = false, catalogLoading = false, catalogHasMore = false) }
             val key = stateStore.databaseKey()
             databaseKey = key
             Client.setLogMessageHandler(0) { _, _ ->
@@ -552,7 +738,9 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             }
             if (saved.pairedUserId != 0L && saved.pairedChatId != 0L) {
                 requestCachedFileRefresh(context)
-                synchronized(lock) { videos.values.toList() }.forEach { restoreThumbnailRemote(context, it, owner) }
+                restoreThumbnailRemotes(context, synchronized(lock) {
+                    videos.values.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId }).take(METADATA_REFRESH_LIMIT)
+                }, owner)
                 requestPairedChatSnapshot(context)
             }
         }
@@ -574,6 +762,14 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 )
             }
         }
+        val value = credentials
+        if (value != null && legacyCatalogImportAllowed) {
+            BotPrivateStore(appContext ?: return).apply {
+                botUserId = user.id
+                botTokenFingerprint = tokenFingerprint(value.token)
+            }
+        }
+        appContext?.takeIf { pairedUserId > 0L && pairedChatId > 0L }?.let(::loadInitialCatalog)
     }
 
     fun pair(context: Context): String? {
@@ -616,10 +812,15 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         val customTitle = BotVideoTitlePolicy.normalize(title)
 
         io.execute {
+            val scope = catalogScopeId()
+            val store = BotPrivateStore(app)
+            val catalogRow = if (scope != null) runCatching {
+                store.catalogVideo(scope, video.chatId, video.messageId, legacyCatalogImportAllowed)
+            }.getOrNull() else null
             val targetExists = synchronized(lock) {
                 video.chatId > 0L && video.chatId == pairedChatId && video.messageId > 0L &&
                     !isMessageBlockedLocked(BotMessageKey(video.chatId, video.messageId)) &&
-                    videos[video.messageId]?.chatId == video.chatId
+                    catalogRow?.chatId == video.chatId && catalogRow.messageId == video.messageId
             }
             if (!targetExists) {
                 val error = "받은 영상 목록에서 이 항목을 찾지 못했어요. 새로고침한 뒤 다시 시도해 주세요."
@@ -629,7 +830,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             }
 
             val persisted = try {
-                BotPrivateStore(app).renameVideo(video.chatId, video.messageId, customTitle)
+                val exactScope = scope ?: throw IllegalStateException("paired account unavailable")
+                store.renameCatalogVideo(exactScope, video.chatId, video.messageId, customTitle, legacyCatalogImportAllowed)
             } catch (_: Exception) {
                 null
             }
@@ -641,18 +843,12 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             }
 
             val rows = synchronized(lock) {
-                val live = videos[video.messageId]?.takeIf {
-                    it.chatId == video.chatId && video.chatId == pairedChatId &&
-                        !isMessageBlockedLocked(BotMessageKey(it.chatId, it.messageId))
-                } ?: return@synchronized null
-                videos[video.messageId] = live.copy(customTitle = customTitle)
-                videos.values.toList()
-            }
-            if (rows == null) {
-                val error = "영상이 목록에서 삭제되어 제목을 적용하지 않았어요."
-                publish { copy(error = error) }
-                mainHandler.post { onComplete(error) }
-                return@execute
+                videos[video.messageId]?.takeIf { it.chatId == video.chatId }?.let {
+                    videos[video.messageId] = it.copy(customTitle = persisted.customTitle)
+                }
+                mutableState.value.videos.map { row ->
+                    if (row.chatId == video.chatId && row.messageId == video.messageId) row.copy(customTitle = persisted.customTitle) else row
+                }
             }
             publish { copy(videos = rows, error = null) }
             mainHandler.post { onComplete(null) }
@@ -879,9 +1075,10 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                     val rows = synchronized(lock) {
                         videos.values.filter {
                             it.chatId == ticket.chatId && !isMessageBlockedLocked(BotMessageKey(it.chatId, it.messageId))
-                        }.toList()
+                        }.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId })
+                            .take(METADATA_REFRESH_LIMIT)
                     }
-                    rows.forEach { restoreThumbnailRemote(app, it, ticket.owner) }
+                    restoreThumbnailRemotes(app, rows, ticket.owner)
                     requestIndexedMessageMetadata(app, ticket.owner, ticket.chatId, forceRefresh = true) { successful, total ->
                         if (isCurrentInboxRefresh(ticket)) {
                             val (completed, refreshError) = when {
@@ -1143,37 +1340,50 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         if (!ready || client !== owner || pairedChatId != chatId) return
         val indexed = synchronized(lock) {
             val rows = BotInboxDeletionPolicy.refreshRows(
-                videos.values.toList(), chatId, tombstonedMessages + pendingDeletions, MAX_LISTED_VIDEOS,
+                videos.values.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId }),
+                chatId, tombstonedMessages + pendingDeletions, METADATA_REFRESH_LIMIT,
             )
             (if (forceRefresh) rows else BotThumbnailPolicy.rowsNeedingMetadata(rows) {
                 BotVideoThumbnailData.hasRenderableCache(context, it.thumbnailPath)
-            }).take(MAX_LISTED_VIDEOS)
+            })
         }
         if (indexed.isEmpty()) {
             onComplete?.invoke(0, 0)
             return
         }
+        val nextIndex = AtomicInteger(0)
+        val active = AtomicInteger(0)
         val remaining = AtomicInteger(indexed.size)
         val successful = AtomicInteger(0)
-        indexed.forEach { video ->
-            sendOwned(owner, TdApi.GetMessage(chatId, video.messageId)) { result ->
-                io.execute {
-                    try {
-                        if (!ready || client !== owner || pairedChatId != chatId) return@execute
-                        val message = result as? TdApi.Message ?: return@execute
-                        if (message.chatId != chatId || message.id != video.messageId) return@execute
-                        successful.incrementAndGet()
-                        if (synchronized(lock) {
-                                val key = BotMessageKey(chatId, video.messageId)
-                                videos[video.messageId] == null || isMessageBlockedLocked(key)
-                            }) return@execute
-                        onNewMessage(context, message, "저장된 미리보기 정보 확인", metadataRefresh = true)
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) onComplete?.invoke(successful.get(), indexed.size)
+        lateinit var pump: () -> Unit
+        pump = {
+            while (active.get() < METADATA_REFRESH_CONCURRENCY) {
+                val index = nextIndex.getAndIncrement()
+                if (index >= indexed.size) break
+                val video = indexed[index]
+                active.incrementAndGet()
+                sendOwned(owner, TdApi.GetMessage(chatId, video.messageId)) { result ->
+                    io.execute {
+                        try {
+                            if (!ready || client !== owner || pairedChatId != chatId) return@execute
+                            val message = result as? TdApi.Message ?: return@execute
+                            if (message.chatId != chatId || message.id != video.messageId) return@execute
+                            successful.incrementAndGet()
+                            if (synchronized(lock) {
+                                    val key = BotMessageKey(chatId, video.messageId)
+                                    videos[video.messageId] == null || isMessageBlockedLocked(key)
+                                }) return@execute
+                            onNewMessage(context, message, "저장된 미리보기 정보 확인", metadataRefresh = true)
+                        } finally {
+                            active.decrementAndGet()
+                            if (remaining.decrementAndGet() == 0) onComplete?.invoke(successful.get(), indexed.size)
+                            else pump()
+                        }
                     }
                 }
             }
         }
+        pump()
     }
 
     private fun recordReceiveDiagnostic(value: String) {
@@ -1242,6 +1452,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 this.pendingCreatedMs = 0L
                 this.pairedUserId = sender
                 this.pairedChatId = message.chatId
+                this.botUserId = BotRuntime.botUserId
+                this.botTokenFingerprint = credentials?.token?.let(::tokenFingerprint)
             }
             publish {
                 copy(
@@ -1253,6 +1465,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                     error = null,
                 )
             }
+            loadInitialCatalog(context)
             return
         }
         if (!BotInboxPolicy.acceptsPairedPrivateIncoming(
@@ -1315,17 +1528,14 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             restoredVideoMessages += video.messageId
             deleteAfterLease.remove(video.fileId)
             if (video.thumbnailFileId > 0) deleteAfterLease.remove(video.thumbnailFileId)
-            val removed = buildList<BotVideo> {
-                while (videos.size > MAX_LISTED_VIDEOS) videos.remove(videos.keys.first())?.let { add(it) }
-            }
             lock.notifyAll()
-            removed to videos.values.toList()
+            emptyList<BotVideo>() to videos.values.toList()
         }
         if (admission == null) return
         val evicted = admission.first
         evicted.forEach { it.thumbnailPath?.let(::deleteThumbnailCache) }
         previous?.thumbnailPath?.takeIf { it != mergedVideo.thumbnailPath }?.let(::deleteThumbnailCache)
-        if (previous != mergedVideo) BotPrivateStore(context).videos = admission.second
+        if (previous != mergedVideo) persistCatalogVideo(context, mergedVideo)
         val diagnostic = if (metadataRefresh) "저장된 영상의 미리보기 정보를 새로 확인했어요."
             else if (duplicate) "$source · $contentKind · 이미 목록에 등록된 메시지예요."
             else "$source · $contentKind · 영상 목록에 추가했어요."
@@ -1385,7 +1595,10 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 synchronized(lock) { pendingDeletions.addAll(keys) }
 
                 // The encrypted row list and tombstones are committed before visible state changes.
-                val persistedRemoved = store.removeVideos(chatId, ids)
+                val scope = catalogScopeId() ?: throw IllegalStateException("paired account unavailable")
+                val persistedRemoved = store.deleteCatalogVideos(scope, chatId, ids, legacyCatalogImportAllowed)
+                // Keep the legacy snapshot's tombstones current for startup paths that run before TDLib reveals bot identity.
+                store.removeVideos(chatId, ids)
                 val cleanup = synchronized(lock) {
                     val removedFromRuntime = videos.values.filter { BotMessageKey(it.chatId, it.messageId) in keys }
                     val removedByKey = (persistedRemoved + removedFromRuntime)
@@ -1452,29 +1665,53 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         return true
     }
 
+    @Volatile private var playbackResolutionDeadline: Runnable? = null
+
     fun play(context: Context, video: BotVideo, startPositionMs: Long = 0L) {
+        cancelPendingPlayback()
         val requestGeneration = playbackRequestGeneration.issue()
-        StreamPlayback.beginBotResolution(context, video)
-        io.execute {
-            resolveVideoFile(
-                context.applicationContext,
-                video,
-                onFailure = { message ->
-                    mainHandler.post {
-                        if (playbackRequestGeneration.isCurrent(requestGeneration)) {
-                            StreamPlayback.failBotResolution(video.fileId, message)
-                        }
+        val completed = AtomicBoolean(false)
+        StreamPlayback.beginBotResolution(context, video, startPositionMs)
+        lateinit var deadline: Runnable
+        fun finish(): Boolean {
+            if (!playbackRequestGeneration.isCurrent(requestGeneration) || !completed.compareAndSet(false, true)) return false
+            mainHandler.removeCallbacks(deadline)
+            if (playbackResolutionDeadline === deadline) playbackResolutionDeadline = null
+            return true
+        }
+        fun fail(message: String) {
+            mainHandler.post {
+                if (finish()) StreamPlayback.failBotResolution(video.fileId, message)
+            }
+        }
+        deadline = Runnable {
+            if (finish()) StreamPlayback.failBotResolution(video.fileId, "봇 연결이 변경되어 영상을 재생하지 못했어요. 다시 시도해 주세요.")
+        }
+        playbackResolutionDeadline = deadline
+        mainHandler.postDelayed(deadline, BotPlaybackTestHooks.resolutionTimeoutMs ?: RECONNECT_TIMEOUT_MS)
+        val resolved: (BotVideo) -> Unit = { selected ->
+            mainHandler.post {
+                if (!finish()) return@post
+                if (ready && !isMessageBlocked(selected.chatId, selected.messageId)) {
+                    runCatching { StreamPlayback.playBot(context, selected, startPositionMs) }.onFailure {
+                        AppDiagnostics.failure("bot-playback-start", it)
+                        StreamPlayback.failBotResolution(selected.fileId, "Could not start bot playback. Try again.")
                     }
-                },
-            ) { resolved ->
-                mainHandler.post {
-                    if (!playbackRequestGeneration.isCurrent(requestGeneration)) return@post
-                    if (ready && !isMessageBlocked(resolved.chatId, resolved.messageId)) {
-                        StreamPlayback.playBot(context, resolved, startPositionMs)
-                    } else {
-                        StreamPlayback.failBotResolution(video.fileId, "봇 연결이 변경되어 영상을 재생하지 못했어요. 다시 시도해 주세요.")
-                    }
+                } else {
+                    StreamPlayback.failBotResolution(video.fileId, "Could not start bot playback. Try again.")
                 }
+            }
+        }
+        io.execute {
+            try {
+                val override = BotPlaybackTestHooks.resolver
+                if (override != null) override.resolve(context.applicationContext, video, ::fail, resolved)
+                else resolveVideoFile(context.applicationContext, video, reportFailure = false,
+                    cancelled = { completed.get() || !playbackRequestGeneration.isCurrent(requestGeneration) },
+                    onFailure = ::fail, onResolved = resolved)
+            } catch (error: Exception) {
+                AppDiagnostics.failure("bot-playback-resolve", error)
+                fail("Could not resolve bot playback. Try again.")
             }
         }
     }
@@ -1482,6 +1719,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     /** Invalidate pending media resolution when the user stops or switches playback sources. */
     internal fun cancelPendingPlayback() {
         playbackRequestGeneration.invalidate()
+        playbackResolutionDeadline?.let(mainHandler::removeCallbacks)
+        playbackResolutionDeadline = null
     }
 
     /** Resolve an inbox item before opening it in a compatible external video app. */
@@ -1495,11 +1734,6 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             }
             if (pairedUserId <= 0L || video.chatId != pairedChatId || isMessageBlocked(video.chatId, video.messageId)) {
                 publish { copy(error = "연결한 Telegram 계정의 비공개 대화 영상만 열 수 있어요.") }
-                return@execute
-            }
-            val current = synchronized(lock) { videos[video.messageId] }
-            if (current == null || current.chatId != pairedChatId) {
-                publish { copy(error = "이 영상은 현재 봇 받은 편지함에 없어요. 목록을 새로고침해 주세요.") }
                 return@execute
             }
             resolveVideoFile(app, video) { resolved ->
@@ -1524,11 +1758,11 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             return
         }
         val app = context.applicationContext
-        val currentState = synchronized(lock) { videos[video.messageId] }
+        val currentState = synchronized(lock) { videos[video.messageId]?.takeIf { it.chatId == video.chatId } }
         val sender = (synchronized(lock) { chatTypes[video.chatId] } as? TdApi.ChatTypePrivate)?.userId
-        if (!ready || pairedUserId <= 0L || currentState == null || currentState.chatId != pairedChatId ||
+        if (!ready || pairedUserId <= 0L || video.chatId != pairedChatId ||
             isMessageBlocked(video.chatId, video.messageId) ||
-            currentState.needsForward || sender != pairedUserId || video.chatId != pairedChatId) {
+            video.needsForward || currentState?.needsForward == true || sender != null && sender != pairedUserId) {
             publish { copy(error = "연결한 비공개 대화의 저장 가능한 영상을 선택해 주세요.") }
             return
         }
@@ -1561,8 +1795,11 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         val generation = request.getLongExtra(ConversionService.EXTRA_SOURCE_BOT_GENERATION, clientGeneration)
         require(generation == clientGeneration) { "봇 연결이 바뀌었어요. 다시 저장해 주세요." }
         if (messageId <= 0L) return request.getIntExtra(EXTRA_TDLIB_FILE_ID, 0)
-        val video = synchronized(lock) { videos[messageId] }
-            ?: throw java.io.IOException("봇 목록에서 영상을 다시 선택해 주세요.")
+        val scope = catalogScopeId()
+        val video = synchronized(lock) { videos[messageId] } ?: scope?.let {
+            catalogVideo(context.applicationContext, it, chatId, messageId)
+        } ?: throw java.io.IOException("The saved video is unavailable in the active bot catalog.")
+        require(scope != null && scope == catalogScopeId()) { "The active bot account changed during save resolution" }
         require(video.chatId == chatId && !video.needsForward) { "저장할 영상 정보를 다시 확인해 주세요." }
         val latch = java.util.concurrent.CountDownLatch(1)
         val outcome = java.util.concurrent.atomic.AtomicReference<Result<BotVideo>?>(null)
@@ -1749,9 +1986,28 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     }
 
     private fun requestCachedFileRefresh(context: Context, forceRefresh: Boolean = false) {
-        synchronized(lock) { videos.values.toList() }.filter { it.remoteFileId.isNotBlank() }.forEach { video ->
-            resolveVideoFile(context, video, reportFailure = false, forceRefresh = forceRefresh) { }
+        val rows = synchronized(lock) {
+            videos.values.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId })
+                .take(METADATA_REFRESH_LIMIT)
+        }.filter { it.remoteFileId.isNotBlank() }
+        val next = AtomicInteger(0)
+        val active = AtomicInteger(0)
+        lateinit var pump: () -> Unit
+        pump = {
+            while (active.get() < METADATA_REFRESH_CONCURRENCY) {
+                val index = next.getAndIncrement()
+                if (index >= rows.size) break
+                val video = rows[index]
+                active.incrementAndGet()
+                val done = {
+                    active.decrementAndGet()
+                    pump()
+                }
+                resolveVideoFile(context, video, reportFailure = false, forceRefresh = forceRefresh,
+                    onFailure = { done() }, onResolved = { done() })
+            }
         }
+        pump()
     }
 
     /** Session file numbers are refreshed from the encrypted, persistent remote identifier. */
@@ -1775,7 +2031,14 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             fail("봇 연결이 완료된 뒤 다시 들어 주세요.")
             return
         }
-        val current = synchronized(lock) { videos[requested.messageId] }
+        val current = synchronized(lock) { videos[requested.messageId] } ?: run {
+            val scope = catalogScopeId()
+            if (scope == null) {
+                fail("Active Telegram account could not be confirmed.")
+                return
+            }
+            runCatching { catalogVideo(context, scope, requested.chatId, requested.messageId) }.getOrNull()
+        }
         if (current == null) {
             fail("이 영상은 현재 봇 받은 편지함에 없어요. 목록을 새로고침해 주세요.")
             return
@@ -1808,7 +2071,10 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                     videos[current.messageId]?.takeIf {
                         !isMessageBlockedLocked(BotMessageKey(it.chatId, it.messageId))
                     }
-                }
+                } ?: runCatching {
+                    val scope = catalogScopeId() ?: return@runCatching null
+                    catalogVideo(context, scope, current.chatId, current.messageId)
+                }.getOrNull()
                 if (latest == null || latest.chatId != pairedChatId || latest.remoteFileId != current.remoteFileId) {
                     fail("영상 정보가 바뀌어 열지 못했어요. 목록을 새로고침해 주세요.")
                     return@execute
@@ -1833,7 +2099,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                     val live = videos[current.messageId]?.takeIf {
                         it.chatId == current.chatId && it.remoteFileId == current.remoteFileId &&
                             !isMessageBlockedLocked(BotMessageKey(it.chatId, it.messageId))
-                    } ?: return@synchronized null
+                    } ?: latest?.takeIf { it.chatId == current.chatId && it.remoteFileId == current.remoteFileId }
+                        ?: return@synchronized null
                     val value = live.copy(
                         fileId = file.id,
                         bytes = BotMediaClassifier.listedFileSize(file).takeIf { it > 0L } ?: live.bytes,
@@ -1846,7 +2113,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                     lock.notifyAll()
                     value
                 } ?: run { fail("저장할 영상이 목록에서 제거됐어요."); return@execute }
-                BotPrivateStore(context).videos = synchronized(lock) { videos.values.toList() }
+                persistCatalogVideo(context, restored)
                 publish { copy(videos = synchronized(lock) { BotRuntime.videos.values.toList() }) }
                 logReceiveDiagnostic("file-restore success")
                 if (restoreThumbnail && !cancelled()) restoreThumbnailRemote(context, restored, owner)
@@ -1886,36 +2153,61 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         BotThumbnailPolicy.rowsForCompletedFile(videos.values.toList(), fileId)
     }
 
-    private fun restoreThumbnailRemote(context: Context, video: BotVideo, owner: Client) {
-        val current = synchronized(lock) { videos[video.messageId] } ?: return
-        if (isMessageBlocked(current.chatId, current.messageId)) return
-        if (BotVideoThumbnailData.hasRenderableCache(context, current.thumbnailPath)) return
-        val remote = current.thumbnailRemoteFileId.takeIf(String::isNotBlank) ?: return
-        sendOwned(owner, TdApi.GetRemoteFile(remote, null)) { result ->
-            val thumb = result as? TdApi.File ?: return@sendOwned
-            io.execute {
-                if (client !== owner || !ready || current.messageId != video.messageId || current.chatId != pairedChatId) return@execute
-                val updated = synchronized(lock) {
-                    videos[video.messageId]?.takeIf { latest ->
-                        val sameMedia = if (latest.remoteFileId.isNotBlank() && current.remoteFileId.isNotBlank()) {
-                            latest.remoteFileId == current.remoteFileId
-                        } else {
-                            latest.fileId == current.fileId
-                        }
-                        !isMessageBlockedLocked(BotMessageKey(latest.chatId, latest.messageId)) &&
-                            latest.chatId == current.chatId && latest.chatId == pairedChatId &&
-                            latest.thumbnailRemoteFileId == remote && sameMedia
-                    }?.let { latest ->
-                        latest.copy(thumbnailFileId = thumb.id).also { videos[video.messageId] = it }
-                    }
-                }
-                if (updated != null) {
-                    BotPrivateStore(context).videos = synchronized(lock) { videos.values.toList() }
-                    publish { copy(videos = synchronized(lock) { BotRuntime.videos.values.toList() }) }
-                    startThumbnailDownload(context, updated, thumb)
+    private fun restoreThumbnailRemotes(context: Context, rows: List<BotVideo>, owner: Client) {
+        val next = AtomicInteger(0)
+        val active = AtomicInteger(0)
+        lateinit var pump: () -> Unit
+        pump = {
+            while (active.get() < METADATA_REFRESH_CONCURRENCY) {
+                val index = next.getAndIncrement()
+                if (index >= rows.size) break
+                active.incrementAndGet()
+                restoreThumbnailRemote(context, rows[index], owner) {
+                    active.decrementAndGet()
+                    pump()
                 }
             }
         }
+        pump()
+    }
+
+    private fun restoreThumbnailRemote(
+        context: Context,
+        video: BotVideo,
+        owner: Client,
+        onComplete: () -> Unit = {},
+    ) {
+        val completed = AtomicBoolean(false)
+        fun finish() { if (completed.compareAndSet(false, true)) onComplete() }
+        val current = synchronized(lock) { videos[video.messageId] } ?: run { finish(); return }
+        if (isMessageBlocked(current.chatId, current.messageId) ||
+            BotVideoThumbnailData.hasRenderableCache(context, current.thumbnailPath)) { finish(); return }
+        val remote = current.thumbnailRemoteFileId.takeIf(String::isNotBlank) ?: run { finish(); return }
+        try {
+            sendOwned(owner, TdApi.GetRemoteFile(remote, null)) { result ->
+                val thumb = result as? TdApi.File ?: run { finish(); return@sendOwned }
+                io.execute {
+                    try {
+                        if (client !== owner || !ready || current.messageId != video.messageId || current.chatId != pairedChatId) return@execute
+                        val updated = synchronized(lock) {
+                            videos[video.messageId]?.takeIf { latest ->
+                                val sameMedia = if (latest.remoteFileId.isNotBlank() && current.remoteFileId.isNotBlank()) {
+                                    latest.remoteFileId == current.remoteFileId
+                                } else latest.fileId == current.fileId
+                                !isMessageBlockedLocked(BotMessageKey(latest.chatId, latest.messageId)) &&
+                                    latest.chatId == current.chatId && latest.chatId == pairedChatId &&
+                                    latest.thumbnailRemoteFileId == remote && sameMedia
+                            }?.let { latest -> latest.copy(thumbnailFileId = thumb.id).also { videos[video.messageId] = it } }
+                        }
+                        if (updated != null) {
+                            persistCatalogVideo(context, updated)
+                            publish { copy(videos = synchronized(lock) { BotRuntime.videos.values.toList() }) }
+                            startThumbnailDownload(context, updated, thumb)
+                        }
+                    } finally { finish() }
+                }
+            }
+        } catch (_: Exception) { finish() }
     }
 
     private fun cacheCompletedThumbnail(context: Context?, video: BotVideo, file: TdApi.File) {
@@ -1957,7 +2249,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             return
         }
         val previousPath = update.second
-        BotPrivateStore(app).videos = synchronized(lock) { videos.values.toList() }
+        persistCatalogVideo(app, update.first)
         publish { copy(videos = synchronized(lock) { BotRuntime.videos.values.toList() }) }
         previousPath?.takeIf { it != path }?.let(::deleteThumbnailCache)
     }
@@ -2089,7 +2381,10 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     internal const val EXTRA_TDLIB_FILE_ID = "tdlib_file_id"
     internal const val EXTRA_TDLIB_NAME = "tdlib_file_name"
     internal const val EXTRA_TDLIB_SIZE = "tdlib_file_size"
-    private const val MAX_LISTED_VIDEOS = 50
+    private const val INITIAL_CATALOG_PAGE = 100
+    private const val CATALOG_PAGE_SIZE = 100
+    private const val METADATA_REFRESH_LIMIT = 50
+    private const val METADATA_REFRESH_CONCURRENCY = 4
     private const val PAIRING_NONCE_TTL_MS = 5L * 60L * 1000L
     private const val REFRESH_COOLDOWN_MS = 1_200L
     private const val REFRESH_TIMEOUT_MS = 45_000L

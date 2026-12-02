@@ -14,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal data class BotMessageKey(val chatId: Long, val messageId: Long)
+internal data class BotLegacyCatalogSnapshot(val videos: List<BotVideo>, val tombstones: Set<BotMessageKey>)
 
 internal object BotInboxDeletionPolicy {
     fun keys(chatId: Long, messageIds: Set<Long>): Set<BotMessageKey> =
@@ -37,8 +38,12 @@ internal class BotPrivateStore(
     preferencesName: String = PREFS,
     private val keyAlias: String = KEY_ALIAS,
     legacyAlias: String? = null,
+    catalogDatabaseName: String = BotCatalogStore.DATABASE_NAME,
 ) {
     private val prefs = context.applicationContext.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
+    private val catalog = BotCatalogStore(context, catalogDatabaseName)
+
+    internal fun closeCatalog() = catalog.close()
     // Read fallback is disabled; the legacy alias is retained only for explicit clear().
     private val legacyKeyAlias = legacyAlias ?: if (keyAlias == KEY_ALIAS) LEGACY_KEY_ALIAS else "$keyAlias.legacy"
     private data class InboxData(val videos: List<BotVideo>, val tombstones: Set<BotMessageKey>)
@@ -55,6 +60,12 @@ internal class BotPrivateStore(
     var pairedChatId: Long
         get() = readLong("chat")
         set(value) = writeLong("chat", value)
+    var botUserId: Long
+        get() = readLong("bot_user")
+        set(value) = writeLong("bot_user", value)
+    var botTokenFingerprint: String?
+        get() = readString("bot_token_fingerprint")
+        set(value) = writeString("bot_token_fingerprint", value?.takeIf(String::isNotBlank))
     var videos: List<BotVideo>
         get() = synchronized(INBOX_LOCK) { readInboxStrict().videos }
         set(value) = synchronized(INBOX_LOCK) {
@@ -63,11 +74,59 @@ internal class BotPrivateStore(
                 val previous = stored.videos.firstOrNull { it.chatId == video.chatId && it.messageId == video.messageId }
                 video.mergeThumbnailMetadata(previous)
             }
-            writeInbox(BotInboxDeletionPolicy.visibleRows(rows, stored.tombstones).takeLast(MAX_VIDEOS), stored.tombstones)
+            writeInbox(BotInboxDeletionPolicy.visibleRows(rows, stored.tombstones), stored.tombstones)
         }
+
+    /** Catalog access always completes the strict legacy import before exposing catalog rows. */
+    fun migrateLegacyCatalog(scopeId: String) = catalog.ensureLegacyMigrated(scopeId, this)
+
+    fun catalogVideos(scopeId: String, allowLegacyImport: Boolean = true): List<BotVideo> {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.all(scopeId)
+    }
+    fun catalogPage(scopeId: String, offset: Int, limit: Int, allowLegacyImport: Boolean = true): List<BotVideo> {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.page(scopeId, offset, limit)
+    }
+    fun catalogPageWithMore(scopeId: String, offset: Int, limit: Int, allowLegacyImport: Boolean = true): Pair<List<BotVideo>, Boolean> {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.pageWithMore(scopeId, offset, limit)
+    }
+    fun catalogVideo(scopeId: String, chatId: Long, messageId: Long, allowLegacyImport: Boolean = true): BotVideo? {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.get(scopeId, chatId, messageId)
+    }
+    fun isCatalogDeleted(scopeId: String, chatId: Long, messageId: Long, allowLegacyImport: Boolean = true): Boolean {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.isDeleted(scopeId, chatId, messageId)
+    }
+    fun upsertCatalogVideo(scopeId: String, video: BotVideo, allowLegacyImport: Boolean = true) {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        catalog.upsert(scopeId, video)
+    }
+    fun upsertCatalogVideos(scopeId: String, videos: List<BotVideo>, allowLegacyImport: Boolean = true) {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        catalog.upsertAll(scopeId, videos)
+    }
+    fun deleteCatalogVideos(scopeId: String, chatId: Long, messageIds: Set<Long>, allowLegacyImport: Boolean = true): List<BotVideo> {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.delete(scopeId, chatId, messageIds)
+    }
+    fun renameCatalogVideo(scopeId: String, chatId: Long, messageId: Long, customTitle: String?, allowLegacyImport: Boolean = true): BotVideo? {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.update(scopeId, chatId, messageId) { it.copy(customTitle = customTitle?.let(BotVideoTitlePolicy::normalize)) }
+    }
+    fun setCatalogVideoTags(scopeId: String, chatId: Long, messageId: Long, tags: List<String>, allowLegacyImport: Boolean = true): BotVideo? {
+        catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
+        return catalog.update(scopeId, chatId, messageId) { it.copy(tags = TagPolicy.normalizeTags(tags)) }
+    }
 
     val deletedMessageKeys: Set<BotMessageKey>
         get() = synchronized(INBOX_LOCK) { readInboxStrict().tombstones }
+
+    internal fun legacyCatalogMigrationSnapshot(): BotLegacyCatalogSnapshot = synchronized(INBOX_LOCK) {
+        readInboxStrict().let { BotLegacyCatalogSnapshot(it.videos, it.tombstones) }
+    }
 
     /** Commit row removal and durable tombstones together in one encrypted preference value. */
     fun removeVideos(chatId: Long, messageIds: Set<Long>): List<BotVideo> = synchronized(INBOX_LOCK) {
@@ -159,7 +218,7 @@ internal class BotPrivateStore(
                 customTitle = row.optString("custom_title", "").takeIf(String::isNotBlank),
                 tags = TagPolicy.normalizeTags(row.optJSONArray("tags")?.let { tags -> (0 until tags.length()).mapNotNull { tags.optString(it, null) } }.orEmpty()),
             )
-        } }.takeLast(MAX_VIDEOS)
+        } }
 
     private fun validateMigrationField(name: String, bytes: ByteArray) {
         val value = bytes.toString(Charsets.UTF_8)
@@ -173,15 +232,16 @@ internal class BotPrivateStore(
                     root.optJSONArray("tombstones") ?: JSONArray()
                 }
             }
-            "nonce_created", "user", "chat" -> if (value.isNotEmpty()) require(value.toLongOrNull() != null)
+            "nonce_created", "user", "chat", "bot_user" -> if (value.isNotEmpty()) require(value.toLongOrNull() != null)
             "nonce" -> Unit
+            "bot_token_fingerprint" -> if (value.isNotEmpty()) require(value.matches(Regex("[0-9a-f]{64}")))
             else -> error("Unknown private Telegram state field")
         }
     }
 
     private fun writeInbox(videos: List<BotVideo>, tombstones: Set<BotMessageKey>) {
         val rows = JSONArray().apply {
-            videos.takeLast(MAX_VIDEOS).forEach { video -> put(JSONObject()
+            videos.forEach { video -> put(JSONObject()
                 .put("id", video.fileId).put("chat", video.chatId).put("message", video.messageId)
                 .put("name", video.name).put("bytes", video.bytes).put("duration", video.durationSeconds).put("date", video.date)
                 .put("remote", video.remoteFileId).put("mime", video.mimeType.take(128))
@@ -267,9 +327,8 @@ internal class BotPrivateStore(
         const val TAG_BITS = 128
         const val KEY_DB_KEY = "encrypted_tdlib_database_key"
         const val KEY_VIDEOS = "encrypted_recent_videos"
-        const val MAX_VIDEOS = 50
         const val MAX_MINI_BASE64_CHARS = 100_000
         const val INBOX_SCHEMA_VERSION = 3
-        val ENCRYPTED_FIELDS = setOf(KEY_DB_KEY, KEY_VIDEOS, "nonce", "nonce_created", "user", "chat")
+        val ENCRYPTED_FIELDS = setOf(KEY_DB_KEY, KEY_VIDEOS, "nonce", "nonce_created", "user", "chat", "bot_user", "bot_token_fingerprint")
     }
 }

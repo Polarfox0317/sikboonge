@@ -37,6 +37,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,7 +63,8 @@ import io.github.polarfox0317.sikboonge.ui.components.EmptyState
 import io.github.polarfox0317.sikboonge.ui.components.FormColumn
 import io.github.polarfox0317.sikboonge.ui.components.MediaCard
 import io.github.polarfox0317.sikboonge.ui.components.MediaCardActions
-import io.github.polarfox0317.sikboonge.ui.components.ListControls
+import io.github.polarfox0317.sikboonge.ui.components.ListQueryControls
+import io.github.polarfox0317.sikboonge.ui.components.ListSearchControl
 import io.github.polarfox0317.sikboonge.ui.components.MediaTile
 import io.github.polarfox0317.sikboonge.ui.components.MediaMenuItem
 import io.github.polarfox0317.sikboonge.ui.components.RenameDialog
@@ -77,6 +80,7 @@ import io.github.polarfox0317.sikboonge.ui.state.ListLayout
 import io.github.polarfox0317.sikboonge.ui.state.ListQuery
 import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
+import kotlinx.coroutines.flow.collect
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -238,6 +242,17 @@ private fun BotInbox(
     onScrollJump: (toTop: Boolean) -> Unit,
 ) {
     val bot = state.bot
+    var loadRequestedForCount by rememberSaveable { mutableIntStateOf(-1) }
+    LaunchedEffect(gridState, bot.catalogHasMore, bot.catalogLoading, bot.videos.size) {
+        snapshotFlow { gridState.layoutInfo }.collect { layout ->
+            val lastVisible = layout.visibleItemsInfo.maxOfOrNull { it.index } ?: -1
+            if (bot.catalogHasMore && !bot.catalogLoading && bot.videos.size != loadRequestedForCount &&
+                layout.totalItemsCount > 0 && lastVisible >= layout.totalItemsCount - 2) {
+                loadRequestedForCount = bot.videos.size
+                actions.onLoadMoreBotVideos()
+            }
+        }
+    }
     val refreshEnabled = !bot.refreshing && !state.selectionMode
     val showReconnectButton = bot.needsReconnect && bot.paired && !state.botSetupRequested && !state.selectionMode
     val pullState = rememberPullToRefreshState()
@@ -245,7 +260,7 @@ private fun BotInbox(
     val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
     val gridPadding = PaddingValues(
         start = contentPadding.calculateStartPadding(direction) + horizontalPadding,
-        top = contentPadding.calculateTopPadding() + AppDimens.itemSpacing,
+        top = AppDimens.itemSpacing,
         end = contentPadding.calculateEndPadding(direction) + horizontalPadding,
         bottom = contentPadding.calculateBottomPadding() + AppDimens.itemSpacing +
             if (showReconnectButton) ButtonDefaults.MediumContainerHeight + AppDimens.itemSpacing else 0.dp,
@@ -255,24 +270,48 @@ private fun BotInbox(
         ListLayout.List -> AppDimens.minimumGridColumnWidth(fontScale)
         ListLayout.Grid -> AppDimens.minimumTileWidth(fontScale)
     }
-    PullToRefreshBox(
-        isRefreshing = state.bot.refreshing,
-        onRefresh = actions::onRefreshBot,
-        enabled = refreshEnabled,
-        state = pullState,
-        modifier = Modifier.fillMaxSize().testTag("botPullRefresh"),
-        indicator = {
-            PullToRefreshDefaults.LoadingIndicator(
-                state = pullState, isRefreshing = state.bot.refreshing,
-                modifier = Modifier.align(Alignment.TopCenter)
-                    .padding(top = contentPadding.calculateTopPadding()),
+    Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding())) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(
+                start = contentPadding.calculateStartPadding(direction) + horizontalPadding,
+                end = contentPadding.calculateEndPadding(direction) + horizontalPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+        ) {
+            ListSearchControl(
+                query = state.botQuery,
+                onQueryChange = actions::onBotQueryChanged,
+                placeholder = "\uBD07 \uC601\uC0C1 \uAC80\uC0C9",
+                tagPrefix = "bot",
+                modifier = Modifier.fillMaxWidth().padding(top = AppDimens.itemSpacing),
             )
-        },
-    ) {
+            ListQueryControls(
+                query = state.botQuery,
+                onQueryChange = actions::onBotQueryChanged,
+                layout = state.botLayout,
+                onLayoutChange = { actions.onLayoutChanged(Destination.Bot, it) },
+                tagPrefix = "bot",
+                modifier = Modifier.fillMaxWidth(),
+                tagVocabulary = state.botTagVocabulary,
+            )
+        }
+        PullToRefreshBox(
+            isRefreshing = state.bot.refreshing,
+            onRefresh = actions::onRefreshBot,
+            enabled = refreshEnabled,
+            state = pullState,
+            modifier = Modifier.weight(1f).fillMaxWidth().testTag("botPullRefresh"),
+            indicator = {
+                PullToRefreshDefaults.LoadingIndicator(
+                    state = pullState, isRefreshing = state.bot.refreshing,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = AppDimens.itemSpacing),
+                )
+            },
+        ) {
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minimumColumnWidth),
             state = gridState,
-            modifier = Modifier.fillMaxSize().consumeWindowInsets(contentPadding).testTag("botContent"),
+            modifier = Modifier.fillMaxSize().testTag("botContent"),
             contentPadding = gridPadding,
             horizontalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
             verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
@@ -286,18 +325,6 @@ private fun BotInbox(
                         modifier = Modifier.testTag("botDisconnectedNotice"),
                     )
                 }
-            }
-            item(key = "listControls", span = { GridItemSpan(maxLineSpan) }) {
-                ListControls(
-                    query = state.botQuery,
-                    onQueryChange = actions::onBotQueryChanged,
-                    layout = state.botLayout,
-                    onLayoutChange = { actions.onLayoutChanged(Destination.Bot, it) },
-                    placeholder = "\uBD07 \uC601\uC0C1 \uAC80\uC0C9",
-                    tagPrefix = "bot",
-                    modifier = Modifier.fillMaxWidth(),
-                    tagVocabulary = state.botTagVocabulary,
-                )
             }
             if (state.selectionMode && bot.videos.isNotEmpty()) {
                 item(key = "bot-selection-hint", span = { GridItemSpan(maxLineSpan) }) {
@@ -344,7 +371,8 @@ private fun BotInbox(
                         .testTag(if (state.selectionMode) "botSelect_${video.messageId}" else "botVideo_${video.messageId}")
                         .semantics { if (state.selectionMode) contentDescription = "\uC601\uC0C1 \uC120\uD0DD: ${video.displayName}" }
                     val menuItems = listOf(
-                        MediaMenuItem("\uC7AC\uC0DD\uBAA9\uB85D\uC5D0 \uCD94\uAC00", R.drawable.ic_playlist_add, enabled = available, onClick = { actions.onAddBotVideoToQueue(video) }, testTag = "botAddToQueue"),
+                        MediaMenuItem("재생목록에 추가", R.drawable.ic_playlist_add, onClick = { actions.onRequestAddBotVideosToPlaylist(listOf(video)) }, testTag = "botAddToPlaylist"),
+                        MediaMenuItem("재생 대기열에 추가", R.drawable.ic_playlist_add, enabled = available, onClick = { actions.onAddBotVideoToQueue(video) }, testTag = "botAddToQueue"),
                         MediaMenuItem("\uC601\uC0C1 \uC81C\uBAA9 \uC218\uC815", R.drawable.ic_bot_edit, onClick = { onRename(video.messageId) }, testTag = "botRenameIcon_${video.messageId}"),
                         MediaMenuItem("\uD0DC\uADF8 \uD3B8\uC9D1", R.drawable.ic_tag, onClick = { onEditTags(video.messageId) }, testTag = "botTagEdit_${video.messageId}"),
                         MediaMenuItem("\uB2E4\uB978 \uC571\uC73C\uB85C \uC7AC\uC0DD", R.drawable.ic_bot_open_in_new, enabled = available, onClick = { actions.onExternalPlayBotVideo(video) }, testTag = "botExternalPlay"),
@@ -397,6 +425,17 @@ private fun BotInbox(
                     if (video.needsForward) Text("이전 연결의 영상이에요. 다시 전달하면 들을 수 있어요.", style = MaterialTheme.typography.bodySmall)
                 }
             }
+            if (bot.catalogHasMore) {
+                item(key = "bot-catalog-load-more", span = { GridItemSpan(maxLineSpan) }) {
+                    TextButton(
+                        onClick = actions::onLoadMoreBotVideos,
+                        enabled = !bot.catalogLoading,
+                        modifier = Modifier.fillMaxWidth().testTag("botLoadMore"),
+                    ) {
+                        if (bot.catalogLoading) LoadingIndicator(Modifier.size(20.dp)) else Text("이전 영상 더 불러오기")
+                    }
+                }
+            }
         }
         if (showReconnectButton) {
             Button(
@@ -417,13 +456,13 @@ private fun BotInbox(
             state = gridState,
             enabled = !state.selectionMode,
             onJump = onScrollJump,
-            modifier = Modifier.align(Alignment.BottomEnd)
+            modifier = Modifier.align(Alignment.BottomCenter)
                 .padding(
-                    end = contentPadding.calculateEndPadding(direction) + 16.dp,
                     bottom = contentPadding.calculateBottomPadding() + 16.dp +
                         if (showReconnectButton) ButtonDefaults.MediumContainerHeight + AppDimens.itemSpacing else 0.dp,
                 ),
         )
+        }
     }
 }
 

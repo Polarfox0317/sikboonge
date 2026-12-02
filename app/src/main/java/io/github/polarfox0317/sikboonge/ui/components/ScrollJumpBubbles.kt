@@ -10,6 +10,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +40,27 @@ internal fun ScrollJumpBubbles(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onJump: (toTop: Boolean) -> Unit = {},
+) {
+    ScrollJumpBubblesImpl(remember(state) { GridScrollJumpState(state) }, modifier, enabled, onJump)
+}
+
+@Composable
+internal fun ScrollJumpBubbles(
+    state: LazyListState,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onJump: (toTop: Boolean) -> Unit = {},
+) {
+    ScrollJumpBubblesImpl(remember(state) { ListScrollJumpState(state) }, modifier, enabled, onJump)
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ScrollJumpBubblesImpl(
+    state: ScrollJumpState,
+    modifier: Modifier,
+    enabled: Boolean,
+    onJump: (toTop: Boolean) -> Unit,
 ) {
     var awake by remember(state) { mutableStateOf(false) }
     var jumpInProgress by remember(state) { mutableStateOf(false) }
@@ -93,7 +115,7 @@ internal fun ScrollJumpBubbles(
                 onJump(toTop)
                 coroutineScope.launch {
                     try {
-                        val target = if (toTop) 0 else state.layoutInfo.totalItemsCount - 1
+                        val target = if (toTop) 0 else state.totalItemsCount - 1
                         if (target < 0) return@launch
                         val current = state.firstVisibleItemIndex
                         if (abs(target - current) > 30) {
@@ -135,6 +157,39 @@ internal fun ScrollJumpBubbles(
             }
         }
     }
+}
+
+private interface ScrollJumpState {
+    val isScrollInProgress: Boolean
+    val firstVisibleItemIndex: Int
+    val firstVisibleItemScrollOffset: Int
+    val canScrollForward: Boolean
+    val canScrollBackward: Boolean
+    val totalItemsCount: Int
+    suspend fun scrollToItem(index: Int)
+    suspend fun animateScrollToItem(index: Int)
+}
+
+private class GridScrollJumpState(private val state: LazyGridState) : ScrollJumpState {
+    override val isScrollInProgress get() = state.isScrollInProgress
+    override val firstVisibleItemIndex get() = state.firstVisibleItemIndex
+    override val firstVisibleItemScrollOffset get() = state.firstVisibleItemScrollOffset
+    override val canScrollForward get() = state.canScrollForward
+    override val canScrollBackward get() = state.canScrollBackward
+    override val totalItemsCount get() = state.layoutInfo.totalItemsCount
+    override suspend fun scrollToItem(index: Int) = state.scrollToItem(index)
+    override suspend fun animateScrollToItem(index: Int) = state.animateScrollToItem(index)
+}
+
+private class ListScrollJumpState(private val state: LazyListState) : ScrollJumpState {
+    override val isScrollInProgress get() = state.isScrollInProgress
+    override val firstVisibleItemIndex get() = state.firstVisibleItemIndex
+    override val firstVisibleItemScrollOffset get() = state.firstVisibleItemScrollOffset
+    override val canScrollForward get() = state.canScrollForward
+    override val canScrollBackward get() = state.canScrollBackward
+    override val totalItemsCount get() = state.layoutInfo.totalItemsCount
+    override suspend fun scrollToItem(index: Int) = state.scrollToItem(index)
+    override suspend fun animateScrollToItem(index: Int) = state.animateScrollToItem(index)
 }
 
 private enum class ScrollJumpDirection { Up, Down }

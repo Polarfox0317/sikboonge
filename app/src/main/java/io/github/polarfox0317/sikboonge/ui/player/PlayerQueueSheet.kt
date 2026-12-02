@@ -101,7 +101,7 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
         ) {
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("재생목록", style = MaterialTheme.typography.titleLarge)
+                Text("재생 대기열", style = MaterialTheme.typography.titleLarge)
                 Text("${state.queue.size}개", style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

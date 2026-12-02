@@ -22,6 +22,10 @@ internal fun saveQueueRows(bundle: Bundle, queue: List<QueueItemUi>) {
             putLong("chatId", item.botChatId ?: -1L)
             putInt("fileId", item.botFileId ?: -1)
             putString("artworkPath", item.artworkPath)
+            putString("libraryId", item.libraryId)
+            putString("botScopeId", item.botScopeId)
+            putString("originPlaylistId", item.originPlaylistId)
+            putString("originEntryId", item.originEntryId)
         })
         if (item.artworkBase64.isNotEmpty()) bundle.putString(ARTWORK_SLOT_PREFIX + index, item.artworkBase64)
     }
@@ -49,6 +53,10 @@ internal fun readQueueRows(bundle: Bundle): List<QueueRow> {
             botFileId = row.getInt("fileId", -1).takeIf { it >= 0 },
             artworkPath = row.getString("artworkPath"),
             artworkBase64 = bundle.getString(ARTWORK_SLOT_PREFIX + index).orEmpty(),
+            libraryId = row.getString("libraryId"),
+            botScopeId = row.getString("botScopeId"),
+            originPlaylistId = row.getString("originPlaylistId"),
+            originEntryId = row.getString("originEntryId"),
         )
     }
 }

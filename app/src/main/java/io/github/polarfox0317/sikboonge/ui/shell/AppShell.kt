@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
@@ -42,6 +44,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
@@ -60,11 +63,15 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -74,9 +81,11 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Velocity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -93,6 +102,9 @@ import io.github.polarfox0317.sikboonge.ui.bot.BotInboxSubtitle
 import io.github.polarfox0317.sikboonge.ui.components.SelectionToolbar
 import io.github.polarfox0317.sikboonge.ui.feedback.MessageController
 import io.github.polarfox0317.sikboonge.ui.library.LibraryScreen
+import io.github.polarfox0317.sikboonge.ui.playlists.PlaylistsScreen
+import io.github.polarfox0317.sikboonge.ui.playlists.PlaylistPickerSheet
+import io.github.polarfox0317.sikboonge.ui.playlists.PlaylistDialogs
 import io.github.polarfox0317.sikboonge.ui.convert.ConvertScreen
 import io.github.polarfox0317.sikboonge.ui.player.PlayerHost
 import io.github.polarfox0317.sikboonge.ui.player.ResumePlaybackDialog
@@ -110,6 +122,7 @@ import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
 import io.github.polarfox0317.sikboonge.ui.theme.rememberWindowTier
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 // app choice: matches PlayerHost MiniArtworkSize (56dp) plus its two AppDimens.itemSpacing insets.
@@ -138,10 +151,14 @@ internal fun AppShell(
     var convertReselection by rememberSaveable { mutableIntStateOf(0) }
     var libraryReselection by rememberSaveable { mutableIntStateOf(0) }
     var botReselection by rememberSaveable { mutableIntStateOf(0) }
+    var playlistsReselection by rememberSaveable { mutableIntStateOf(0) }
     val savedScreens = rememberSaveableStateHolder()
+    var playlistDetailChrome by remember { mutableStateOf(PlaylistDetailChrome()) }
     val convertAppBar = rememberTopAppBarState()
     val libraryAppBar = rememberTopAppBarState()
     val botAppBar = rememberTopAppBarState()
+    val playlistsAppBar = rememberTopAppBarState()
+    val playlistDetailAppBar = rememberTopAppBarState()
     val settingsAppBar = rememberTopAppBarState()
     val licensesAppBar = rememberTopAppBarState()
     val licenseDetailAppBar = rememberTopAppBarState()
@@ -149,21 +166,72 @@ internal fun AppShell(
         Destination.Convert -> convertAppBar
         Destination.Library -> libraryAppBar
         Destination.Bot -> botAppBar
+        Destination.Playlists -> if (state.selectedPlaylistId == null) playlistsAppBar else playlistDetailAppBar
         Destination.Settings -> when (state.settingsPage) {
             SettingsPage.Root -> settingsAppBar
             SettingsPage.Licenses -> licensesAppBar
             is SettingsPage.LicenseDetail -> licenseDetailAppBar
         }
     }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(
-        state = appBarState,
-        snapAnimationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-    )
+    val expandableHeaderKey = when (state.destination) {
+        Destination.Bot -> "bot"
+        Destination.Convert -> "convert"
+        Destination.Library -> "library"
+        Destination.Playlists -> if (state.selectedPlaylistId == null) "playlists" else null
+        Destination.Settings -> null
+    }
+    var botHeaderInitialized by rememberSaveable { mutableStateOf(false) }
+    var convertHeaderInitialized by rememberSaveable { mutableStateOf(false) }
+    var libraryHeaderInitialized by rememberSaveable { mutableStateOf(false) }
+    var playlistsHeaderInitialized by rememberSaveable { mutableStateOf(false) }
+    val headerInitialized = when (expandableHeaderKey) {
+        "bot" -> botHeaderInitialized
+        "convert" -> convertHeaderInitialized
+        "library" -> libraryHeaderInitialized
+        "playlists" -> playlistsHeaderInitialized
+        else -> true
+    }
+    LaunchedEffect(expandableHeaderKey, appBarState.heightOffsetLimit, headerInitialized) {
+        val key = expandableHeaderKey ?: return@LaunchedEffect
+        val collapseLimit = appBarState.heightOffsetLimit
+        if (headerInitialized || !collapseLimit.isFinite() || collapseLimit >= 0f || collapseLimit == -Float.MAX_VALUE) {
+            return@LaunchedEffect
+        }
+        appBarState.heightOffset = collapseLimit
+        when (key) {
+            "bot" -> botHeaderInitialized = true
+            "convert" -> convertHeaderInitialized = true
+            "library" -> libraryHeaderInitialized = true
+            "playlists" -> playlistsHeaderInitialized = true
+        }
+    }
+    val baseScrollBehavior = if (state.destination == Destination.Playlists && state.selectedPlaylistId != null) {
+        TopAppBarDefaults.pinnedScrollBehavior(state = appBarState)
+    } else {
+        TopAppBarDefaults.exitUntilCollapsedScrollBehavior(
+            state = appBarState,
+            snapAnimationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+        )
+    }
+    val scrollBehavior = if (expandableHeaderKey != null) {
+        rememberCollapseOnlyScrollBehavior(baseScrollBehavior)
+    } else {
+        baseScrollBehavior
+    }
     val appBarJumpScope = rememberCoroutineScope()
     val appBarJumpSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     val onAppBarScrollJump: (Boolean) -> Unit = { toTop ->
         appBarJumpScope.launch {
             val topAppBarState = scrollBehavior.state
+            if (state.destination == Destination.Playlists && state.selectedPlaylistId != null) {
+                if (toTop) topAppBarState.contentOffset = 0f
+                topAppBarState.heightOffset = 0f
+                return@launch
+            }
+            if (expandableHeaderKey != null && toTop) {
+                topAppBarState.contentOffset = 0f
+                return@launch
+            }
             if (toTop) topAppBarState.contentOffset = 0f
             animate(
                 initialValue = topAppBarState.heightOffset,
@@ -195,6 +263,7 @@ internal fun AppShell(
                 Destination.Convert -> convertReselection++
                 Destination.Library -> libraryReselection++
                 Destination.Bot -> botReselection++
+                Destination.Playlists -> playlistsReselection++
                 Destination.Settings -> Unit
             }
         }
@@ -255,6 +324,7 @@ internal fun AppShell(
                         menuExpanded = menuExpanded,
                         onMenuExpandedChange = { menuExpanded = it },
                         menuGroups = groups,
+                        playlistDetailChrome = playlistDetailChrome,
                     )
                 },
                 bottomBar = {
@@ -309,6 +379,7 @@ internal fun AppShell(
                                     Destination.Convert -> convertReselection
                                     Destination.Library -> libraryReselection
                                     Destination.Bot -> botReselection
+                                    Destination.Playlists -> playlistsReselection
                                     Destination.Settings -> 0
                                 }
                                 val deliveredReselection = entryReselectionToken(reselection)
@@ -331,6 +402,18 @@ internal fun AppShell(
                                         contentPadding = screenPadding,
                                         reselectionToken = deliveredReselection,
                                         onScrollJump = onAppBarScrollJump,
+                                    )
+                                    Destination.Playlists -> PlaylistsScreen(
+                                        state, actions, tier,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = screenPadding,
+                                        reselectionToken = deliveredReselection,
+                                        onScrollJump = onAppBarScrollJump,
+                                        onDetailChromeState = { playlistId, titleVisible ->
+                                            if (state.destination == Destination.Playlists && state.selectedPlaylistId == playlistId) {
+                                                playlistDetailChrome = PlaylistDetailChrome(playlistId, titleVisible)
+                                            }
+                                        },
                                     )
                                     Destination.Settings -> {
                                         val settingsPages = rememberSaveableStateHolder()
@@ -381,8 +464,21 @@ internal fun AppShell(
                             selectedCount = state.selectedCount(),
                             allSelected = state.allVisibleSelected(),
                             onToggleAll = actions::onSelectAllCurrentItems,
-                            onDelete = { state.requestSelectedDelete(actions) },
+                            onDelete = {
+                                state.requestSelectedDelete(actions)
+                                if (state.topLevelDestination == Destination.Playlists) actions.onClearSelection()
+                            },
                             onClose = actions::onClearSelection,
+                            deleteLabel = if (state.destination == Destination.Playlists) "선택 항목 제거" else "삭제",
+                            onAddToPlaylist = when (state.topLevelDestination) {
+                                Destination.Library -> ({
+                                    actions.onRequestAddAudioToPlaylist(state.visibleHistory.filter { it.path in state.selectedAudioPaths })
+                                })
+                                Destination.Bot -> ({
+                                    actions.onRequestAddBotVideosToPlaylist(state.visibleBotVideos.filter { it.messageId in state.selectedBotMessageIds })
+                                })
+                                else -> null
+                            },
                             modifier = Modifier.align(Alignment.BottomCenter).padding(
                                 bottom = innerPadding.calculateBottomPadding() + miniReserve + AppDimens.itemSpacing,
                             ),
@@ -419,19 +515,26 @@ internal fun AppShell(
             onDismiss = actions::onDismissResumePrompt,
         )
     }
+    if (state.playlistPickerVisible && state.destination != Destination.Settings) {
+        PlaylistPickerSheet(state, actions)
+    }
+    PlaylistDialogs(state, actions)
     NavigationBackHandler(
         state = backState,
         isBackEnabled = state.resumePrompt != null || imeVisible || menuExpanded || state.selectionMode ||
-            (playerShown && state.playerExpanded) || state.destination != Destination.Bot,
+            state.selectedPlaylistId != null || (playerShown && state.playerExpanded) || state.destination != Destination.Bot,
         onBackCompleted = {
             when {
                 state.resumePrompt != null -> actions.onDismissResumePrompt()
                 imeVisible -> { keyboard?.hide(); focusManager.clearFocus() }
                 menuExpanded -> menuExpanded = false
                 state.selectionMode -> actions.onClearSelection()
+                state.playlistReordering -> actions.onTogglePlaylistReordering()
+                state.playlistItemPickerVisible -> actions.onDismissPlaylistItemPicker()
                 state.destination == Destination.Bot && state.botSetupRequested -> actions.onCloseBotSetup()
                 state.destination == Destination.Settings -> actions.onBack()
                 playerShown && state.playerExpanded -> actions.setPlayerExpanded(false)
+                state.selectedPlaylistId != null -> actions.onClosePlaylist()
                 else -> actions.onBack()
             }
         },
@@ -458,8 +561,43 @@ private fun ShellTopBar(
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
     menuGroups: List<ShellMenuGroup>,
+    playlistDetailChrome: PlaylistDetailChrome,
     modifier: Modifier = Modifier,
 ) {
+    val detailChrome = state.selectedPlaylistId?.takeIf { it == playlistDetailChrome.playlistId }?.let { playlistDetailChrome }
+    val detailTitleVisible = detailChrome?.titleVisible ?: true
+    val expandableHeaderKey = when (state.destination) {
+        Destination.Bot -> "bot"
+        Destination.Convert -> "convert"
+        Destination.Library -> "library"
+        Destination.Playlists -> if (state.selectedPlaylistId == null) "playlists" else null
+        Destination.Settings -> null
+    }
+    val titleCanExpand = expandableHeaderKey != null && !state.selectionMode
+    var topLevelHeaderExpanded by rememberSaveable(expandableHeaderKey) { mutableStateOf(false) }
+    LaunchedEffect(expandableHeaderKey, scrollBehavior.state) {
+        if (expandableHeaderKey == null) return@LaunchedEffect
+        snapshotFlow {
+            val barState = scrollBehavior.state
+            val limit = barState.heightOffsetLimit
+            limit.isFinite() && limit < 0f && limit != -Float.MAX_VALUE && barState.heightOffset > limit / 2f
+        }.distinctUntilChanged().collect { expanded -> topLevelHeaderExpanded = expanded }
+    }
+    val headerAnimationScope = rememberCoroutineScope()
+    val headerAnimationSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+    val toggleTopLevelHeader: () -> Unit = {
+        val barState = scrollBehavior.state
+        val collapseLimit = barState.heightOffsetLimit
+        if (titleCanExpand && collapseLimit.isFinite() && collapseLimit < 0f && collapseLimit != -Float.MAX_VALUE) {
+            headerAnimationScope.launch {
+                animate(
+                    initialValue = barState.heightOffset,
+                    targetValue = if (topLevelHeaderExpanded) collapseLimit else 0f,
+                    animationSpec = headerAnimationSpec,
+                ) { value, _ -> barState.heightOffset = value }
+            }
+        }
+    }
     val subtitle: (@Composable () -> Unit)? = when {
         state.destination == Destination.Bot && (state.bot.connected || state.bot.paired) &&
             (!state.botSetupRequested || state.bot.connected) && !state.selectionMode ->
@@ -468,28 +606,44 @@ private fun ShellTopBar(
             { { ConvertSubtitle() } }
         state.destination == Destination.Library && !state.selectionMode ->
             { { LibrarySubtitle(state.history.size) } }
+        state.destination == Destination.Playlists && !state.selectionMode && state.selectedPlaylistId == null ->
+            { { Text("나만의 재생 순서", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) } }
         else -> null
     }
     ShellFlexibleTopAppBar(
+        small = state.destination == Destination.Playlists && state.selectedPlaylistId != null,
         subtitle = subtitle,
         title = {
+            val titleText = when {
+                state.selectionMode -> "${state.selectedCount()}개 선택"
+                state.destination == Destination.Playlists && state.selectedPlaylistId != null ->
+                    if (detailTitleVisible) "" else state.playlists.firstOrNull { it.id == state.selectedPlaylistId }?.name.orEmpty()
+                state.destination == Destination.Settings -> when (val page = state.settingsPage) {
+                    SettingsPage.Root -> "설정"
+                    SettingsPage.Licenses -> "오픈소스 라이선스"
+                    is SettingsPage.LicenseDetail -> OpenSourceLicenses.find(page.id)?.name ?: "오픈소스 라이선스"
+                }
+                state.destination == Destination.Library -> "보관함"
+                state.destination == Destination.Playlists -> "재생목록"
+                state.destination == Destination.Bot -> "봇"
+                else -> "변환"
+            }
+            val titleModifier = when {
+                state.selectionMode -> Modifier.testTag("selectionCount")
+                titleCanExpand -> Modifier.heightIn(min = 48.dp)
+                    .clickable(
+                        onClickLabel = if (topLevelHeaderExpanded) "헤더 접기" else "헤더 펼치기",
+                        role = Role.Button,
+                        onClick = toggleTopLevelHeader,
+                    )
+                    .semantics { stateDescription = if (topLevelHeaderExpanded) "펼쳐짐" else "접힘" }
+                    .then(if (state.destination == Destination.Library) Modifier.testTag("libraryTitle") else Modifier)
+                state.destination == Destination.Library -> Modifier.testTag("libraryTitle")
+                else -> Modifier
+            }
             Text(
-                when {
-                    state.selectionMode -> "${state.selectedCount()}개 선택"
-                    state.destination == Destination.Settings -> when (val page = state.settingsPage) {
-                        SettingsPage.Root -> "설정"
-                        SettingsPage.Licenses -> "오픈소스 라이선스"
-                        is SettingsPage.LicenseDetail -> OpenSourceLicenses.find(page.id)?.name ?: "오픈소스 라이선스"
-                    }
-                    state.destination == Destination.Library -> "보관함"
-                    state.destination == Destination.Bot -> "봇"
-                    else -> "변환"
-                },
-                modifier = when {
-                    state.selectionMode -> Modifier.testTag("selectionCount")
-                    state.destination == Destination.Library -> Modifier.testTag("libraryTitle")
-                    else -> Modifier
-                },
+                titleText,
+                modifier = titleModifier,
             )
         },
         modifier = modifier,
@@ -509,10 +663,26 @@ private fun ShellTopBar(
                         modifier = Modifier.testTag("settingsTopBack"),
                     ) { Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "이전 화면으로") }
                 }
+                state.destination == Destination.Playlists && state.selectedPlaylistId != null -> {
+                    val label = if (state.playlistReordering) "순서 편집 종료" else "재생목록 목록으로"
+                    ShellTooltip(label) {
+                        IconButton(
+                            onClick = if (state.playlistReordering) actions::onTogglePlaylistReordering else actions::onClosePlaylist,
+                            shapes = IconButtonDefaults.shapes(),
+                            modifier = Modifier.testTag("playlistTopBack"),
+                        ) {
+                            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = label)
+                        }
+                    }
+                }
             }
         },
         actions = {
-            if (!state.selectionMode && menuGroups.isNotEmpty()) {
+            if (state.destination == Destination.Playlists && state.selectedPlaylistId != null && state.playlistReordering && !state.selectionMode) {
+                TextButton(onClick = actions::onTogglePlaylistReordering, modifier = Modifier.testTag("finishPlaylistReordering")) {
+                    Text("완료")
+                }
+            } else if (!state.selectionMode && menuGroups.isNotEmpty()) {
                 Box {
                     ShellTooltip("탭 메뉴") {
                         IconButton(
@@ -590,8 +760,17 @@ private fun ShellFlexibleTopAppBar(
     navigationIcon: @Composable () -> Unit,
     actions: @Composable RowScope.() -> Unit,
     scrollBehavior: TopAppBarScrollBehavior,
+    small: Boolean = false,
 ) {
-    if (subtitle == null) {
+    if (small) {
+        androidx.compose.material3.CenterAlignedTopAppBar(
+            title = title,
+            modifier = modifier,
+            navigationIcon = navigationIcon,
+            actions = actions,
+            scrollBehavior = scrollBehavior,
+        )
+    } else if (subtitle == null) {
         LargeFlexibleTopAppBar(
             title = title, modifier = modifier, navigationIcon = navigationIcon,
             actions = actions, scrollBehavior = scrollBehavior,
@@ -618,6 +797,33 @@ private fun ShellFlexibleTopAppBar(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun rememberCollapseOnlyScrollBehavior(
+    behavior: TopAppBarScrollBehavior,
+): TopAppBarScrollBehavior = remember(behavior) {
+    val baseConnection = behavior.nestedScrollConnection
+    object : TopAppBarScrollBehavior by behavior {
+        override val nestedScrollConnection: NestedScrollConnection = object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
+                if (available.y < 0f) baseConnection.onPreScroll(available, source) else Offset.Zero
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+                if (consumed.y < 0f || available.y < 0f) {
+                    baseConnection.onPostScroll(consumed, available, source)
+                } else {
+                    Offset.Zero
+                }
+
+            override suspend fun onPreFling(available: Velocity): Velocity =
+                if (available.y < 0f) baseConnection.onPreFling(available) else Velocity.Zero
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+                if (available.y < 0f) baseConnection.onPostFling(consumed, available) else Velocity.Zero
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun ShellTooltip(label: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
@@ -628,11 +834,17 @@ private fun ShellTooltip(label: String, modifier: Modifier = Modifier, content: 
     )
 }
 
+private data class PlaylistDetailChrome(
+    val playlistId: String? = null,
+    val titleVisible: Boolean = true,
+)
+
 private data class ShellDestination(val route: Destination, val label: String, @param:DrawableRes val icon: Int, val tag: String)
 private val ShellDestinations = listOf(
     ShellDestination(Destination.Bot, "봇", R.drawable.ic_smart_toy, "botTab"),
     ShellDestination(Destination.Convert, "변환", R.drawable.ic_menu_audio_format, "convertTab"),
     ShellDestination(Destination.Library, "보관함", R.drawable.ic_library_list, "libraryTab"),
+    ShellDestination(Destination.Playlists, "재생목록", R.drawable.ic_saved_playlists, "playlistsTab"),
 )
 private data class ShellMenuItem(
     val label: String,
@@ -664,6 +876,25 @@ private fun shellMenuGroups(state: AppUiState, actions: AppActions, diagnosticsA
                     "항목 선택", R.drawable.ic_menu_select, "menuSelectItems", "menuIcon_selectItems",
                     enabled = state.visibleBotVideos.isNotEmpty(), onClick = actions::onBeginSelection,
                 ))))
+            }
+            Destination.Playlists -> {
+                if (state.selectedPlaylistId == null) {
+                    add(ShellMenuGroup("menuSection_playlists", listOf(ShellMenuItem(
+                        "새 재생목록", R.drawable.ic_playlist_add, "createPlaylist", "menuIcon_createPlaylist",
+                        onClick = actions::onRequestCreatePlaylist,
+                    ))))
+                } else if (!state.playlistReordering) {
+                    val playlistId = state.selectedPlaylistId
+                    add(ShellMenuGroup("menuSection_playlistManagement", listOf(
+                        ShellMenuItem("순서 편집", R.drawable.ic_menu_select, "reorderPlaylist", "menuIcon_reorderPlaylist",
+                            enabled = (state.playlists.firstOrNull { it.id == playlistId }?.entries?.size ?: 0) > 1,
+                            onClick = actions::onTogglePlaylistReordering),
+                        ShellMenuItem("이름 변경", R.drawable.ic_media_edit, "renamePlaylist", "menuIcon_renamePlaylist",
+                            onClick = { actions.onRequestRenamePlaylist(playlistId) }),
+                        ShellMenuItem("재생목록 삭제", R.drawable.ic_media_delete, "deletePlaylist", "menuIcon_deletePlaylist",
+                            onClick = { actions.onRequestDeletePlaylist(playlistId) }),
+                    )))
+                }
             }
             else -> Unit
         }
@@ -759,28 +990,36 @@ private fun Destination.key(): String = when (this) {
     Destination.Convert -> "convert"
     Destination.Library -> "library"
     Destination.Bot -> "bot"
+    Destination.Playlists -> "playlists"
     Destination.Settings -> "settings"
 }
 private fun Destination.order(): Int = when (this) {
     Destination.Bot -> 0
     Destination.Convert -> 1
     Destination.Library -> 2
+    Destination.Playlists -> 3
     Destination.Settings -> 4
 }
 private fun AppUiState.selectedCount(): Int = when (topLevelDestination) {
     Destination.Library -> visibleHistory.count { it.path in selectedAudioPaths }
     Destination.Bot -> visibleBotVideos.count { it.messageId in selectedBotMessageIds }
+    Destination.Playlists -> playlistSelectedEntryIds.size
     else -> 0
 }
 private fun AppUiState.allVisibleSelected(): Boolean = when (topLevelDestination) {
     Destination.Library -> visibleHistory.let { visible -> visible.isNotEmpty() && visible.all { it.path in selectedAudioPaths } }
     Destination.Bot -> visibleBotVideos.let { visible -> visible.isNotEmpty() && visible.all { it.messageId in selectedBotMessageIds } }
+    Destination.Playlists -> selectedPlaylistId?.let { id ->
+        val ids = playlistItems.mapTo(mutableSetOf()) { it.entry.id }
+        ids.isNotEmpty() && playlistSelectedEntryIds.containsAll(ids)
+    } ?: false
     else -> false
 }
 private fun AppUiState.requestSelectedDelete(actions: AppActions) {
     when (topLevelDestination) {
         Destination.Library -> actions.onRequestLibraryDelete(visibleHistory.filter { it.path in selectedAudioPaths })
         Destination.Bot -> actions.onRequestBotDelete(visibleBotVideos.filter { it.messageId in selectedBotMessageIds }.mapTo(mutableSetOf()) { it.messageId })
+        Destination.Playlists -> selectedPlaylistId?.let { actions.onRemovePlaylistEntries(it, playlistSelectedEntryIds) }
         else -> Unit
     }
 }

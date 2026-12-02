@@ -12,7 +12,27 @@ class ReleaseLogicTest {
         assertTrue(compareVersions("0.3.10", "0.3.9")!! > 0)
         assertTrue(compareVersions("0.4", "0.3.99")!! > 0)
         assertEquals(0, compareVersions("1.2", "1.2.0"))
+        assertTrue(compareVersions("999999999999999999999999999999.9", "1000000000000000000000000000000.0")!! < 0)
         assertNull(compareVersions("latest", "0.3.0"))
+    }
+
+    @Test
+    fun stableLetterSuffixSortsAfterItsNumericBaseBeforeTheNextNumericVersion() {
+        assertTrue(compareVersions("1.1.3", "1.1.3a")!! < 0)
+        assertTrue(compareVersions("1.1.3a", "1.1.3b")!! < 0)
+        assertTrue(compareVersions("1.1.3b", "1.1.4")!! < 0)
+        assertTrue(compareVersions("1.1.3z", "1.1.4")!! < 0)
+        assertTrue(compareVersions("1.2", "1.2a")!! < 0)
+    }
+
+    @Test
+    fun letterSuffixNormalizationCanonicalizesNumbersAndIgnoresBuildMetadata() {
+        assertEquals("1.1.3a", normalizedVersion(" v0001.01.003A-debug+build "))
+        assertEquals(0, compareVersions("v0001.01.003A-debug+build", "1.1.3a"))
+        assertEquals("1.2.3", normalizedVersion("v01.002.0003"))
+        assertEquals("1.1.3a", normalizedVersion("v01.001.003A+build"))
+        assertNull(normalizedVersion("1.1.3ab"))
+        assertNull(compareVersions("1.1.3ab", "1.1.4"))
     }
 
     @Test
@@ -51,6 +71,33 @@ class ReleaseLogicTest {
         )
 
         assertEquals("0.3.10", latest?.version)
+    }
+
+    @Test
+    fun selectLatestReleaseOrdersStableLetterTagsAndNumericSuccessor() {
+        val latestLetter = selectLatestRelease(
+            listOf(
+                release(tag = "v1.1.3a"),
+                release(tag = "v1.1.3b"),
+            ),
+        )
+        assertEquals("1.1.3b", latestLetter?.version)
+
+        val latestNumeric = selectLatestRelease(
+            listOf(
+                release(tag = "v1.1.3a"),
+                release(tag = "v1.1.3b"),
+                release(tag = "v1.1.4"),
+            ),
+        )
+        assertEquals("1.1.4", latestNumeric?.version)
+    }
+
+    @Test
+    fun parseReleaseRecordKeepsNormalizedStableLetterSuffix() {
+        val parsed = requireNotNull(parseReleaseRecord(release(tag = "V1.1.3A-debug+build")))
+        assertEquals("1.1.3a", parsed.version)
+        assertEquals("V1.1.3A-debug+build", parsed.tagName)
     }
 
     @Test

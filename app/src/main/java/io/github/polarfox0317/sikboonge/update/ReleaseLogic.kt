@@ -27,33 +27,47 @@ internal data class AppRelease(
     val releaseUrl: String get() = releasePageUrl(tagName)
 }
 
-/** Numeric, suffix-insensitive comparison for tags such as v0.3.0 and installed 0.3.0-debug. */
+/** Numeric comparison with an optional stable letter suffix, ignoring -/+ build metadata. */
 internal fun compareVersions(first: String, second: String): Int? {
     val firstParts = versionParts(first) ?: return null
     val secondParts = versionParts(second) ?: return null
-    val count = maxOf(firstParts.size, secondParts.size)
+    val count = maxOf(firstParts.numeric.size, secondParts.numeric.size)
     for (index in 0 until count) {
-        val left = firstParts.getOrElse(index) { BigInteger.ZERO }
-        val right = secondParts.getOrElse(index) { BigInteger.ZERO }
+        val left = firstParts.numeric.getOrElse(index) { BigInteger.ZERO }
+        val right = secondParts.numeric.getOrElse(index) { BigInteger.ZERO }
         val compared = left.compareTo(right)
         if (compared != 0) return compared
     }
-    return 0
+    return compareSuffixes(firstParts.suffix, secondParts.suffix)
 }
 
 internal fun normalizedVersion(version: String): String? {
     val parts = versionParts(version) ?: return null
-    return parts.joinToString(".")
+    return parts.numeric.joinToString(".") + (parts.suffix?.toString().orEmpty())
 }
 
-private fun versionParts(value: String): List<BigInteger>? {
+private data class ParsedVersion(
+    val numeric: List<BigInteger>,
+    val suffix: Char?,
+)
+
+private fun versionParts(value: String): ParsedVersion? {
     val match = VERSION_PATTERN.matchEntire(value.trim()) ?: return null
-    return match.groupValues[1].split('.').map { segment ->
+    val numeric = match.groupValues[1].split('.').map { segment ->
         segment.toBigIntegerOrNull() ?: return null
     }
+    val suffix = match.groupValues[2].singleOrNull()?.lowercaseChar()
+    return ParsedVersion(numeric, suffix)
 }
 
-private val VERSION_PATTERN = Regex("^[vV]?(\\d+(?:\\.\\d+)*)(?:[-+].*)?$")
+private fun compareSuffixes(first: Char?, second: Char?): Int = when {
+    first == null && second == null -> 0
+    first == null -> -1
+    second == null -> 1
+    else -> first.compareTo(second)
+}
+
+private val VERSION_PATTERN = Regex("^[vV]?(\\d+(?:\\.\\d+)*)([A-Za-z]?)(?:[-+].*)?$")
 
 /** Converts the GitHub API's decoded release record into the small app-facing model. */
 internal fun parseReleaseRecord(record: GithubReleaseRecord): AppRelease? {

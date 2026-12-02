@@ -68,6 +68,7 @@ object StreamPlayback {
             botFileId = video.fileId,
             sourceBytes = video.bytes,
             buffering = true,
+            positionMs = startPositionMs.coerceAtLeast(0L),
             artworkPath = video.thumbnailPath,
             artworkBase64 = video.thumbnailBase64,
         )
@@ -84,7 +85,7 @@ object StreamPlayback {
     }
 
     /** Publish the selected identity while TDLib restores its file asynchronously. */
-    internal fun beginBotResolution(context: Context, video: BotVideo) {
+    internal fun beginBotResolution(context: Context, video: BotVideo, positionMs: Long = 0L) {
         requireMainThread()
         appContext = context.applicationContext
         mutableState.value = StreamingState(
@@ -92,6 +93,8 @@ object StreamPlayback {
             title = video.displayName,
             resolving = true,
             buffering = true,
+            positionMs = positionMs.coerceAtLeast(0L),
+            durationMs = video.durationSeconds.coerceAtLeast(0).toLong() * 1000L,
             botFileId = video.fileId,
             sourceBytes = video.bytes,
             artworkPath = video.thumbnailPath,
@@ -162,7 +165,19 @@ object StreamPlayback {
         }
     }
 
-    fun pause() = command(StreamingAudioService.ACTION_PAUSE)
+    fun pause() {
+        requireMainThread()
+        BotRuntime.cancelPendingPlayback()
+        val current = mutableState.value
+        if (current.source == PlaybackSource.BOT && current.resolving) {
+            mutableState.value = current.copy(resolving = false, buffering = false,
+                ready = true, playing = false, serviceDetached = true)
+        }
+        // A restored/stopped presentation has no service to pause. Do not create an idle service.
+        if (current.source != PlaybackSource.NONE && !current.serviceDetached) {
+            command(StreamingAudioService.ACTION_PAUSE)
+        }
+    }
     fun resume() {
         requireMainThread()
         if (mutableState.value.resolving) return
