@@ -10,12 +10,14 @@ sikboonge (싴붕이) is an Android app for extracting audio from local videos a
 - Extracts audio from local videos selected in **Convert** or shared with the app. The selected video's name, size, and duration appear when available.
 - Saves audio as **Original**, **WAV**, or **MP3**. Choose the global save format in **Settings**; it applies to conversion and bot saves, and saved audio is kept in an in-app library.
 - Plays saved audio in the app and lets you share or export it to another folder.
+- Creates saved **Playlists** containing both Library audio and Bot videos. Rename playlists, reorder items, or add the same item more than once.
+- Keeps newly received Bot videos without the 50-item limit and searches titles and tags across the full saved catalog.
 - Queues bot audio saves. **Sequential** processes one job at a time in Save-click order (FIFO); **Parallel** processes up to three jobs. Paused jobs are skipped. Resuming preserves the original queue rank and never preempts a running job.
 - Pauses, resumes, and cancels downloads. If native audio extraction has already started, resuming restarts extraction from the prepared input. Individual progress and successful-save notifications are available when notifications are allowed.
 - Adds tags to Bot and Library items and searches titles and tags, including Korean choseong queries such as `ㅎㄱ` and mixed Hangul/choseong queries such as `한ㄱ`. `#tag` searches tags only; ordinary search terms match both titles and tags.
 - Offers **Light**, **Dark**, and **System** themes, a first-launch welcome guide, and offline access to bundled open-source licenses and notices in Settings.
 
-The tabs appear in this order: **Bot**, **Convert**, **Library**. The app opens on Bot. Bot media uses the network; conversion from a video already on the device runs locally.
+The tabs appear in this order: **Bot**, **Convert**, **Library**, **Playlists**. The app opens on Bot. Bot media uses the network; conversion from a video already on the device runs locally.
 
 ### Audio formats
 
@@ -41,9 +43,18 @@ Treat the token and `api_hash` as secrets. The app encrypts the saved credential
 - To choose the output format, open **Settings** from the app menu and select **Original**, **WAV**, or **MP3** under audio save format.
 - To convert a video on your device, open **Convert**, choose the video, then tap **Extract audio**. The global format setting is applied.
 - To use a Telegram video, forward it to your configured bot. Play it from **Bot** or save its audio in the globally selected format.
-- In **Library**, select one file to play it immediately, or add several files to a playlist for sequential listening.
 - Share a local video from another app to open it in Convert with the file selected.
 - Find saved results in **Library**. From there, play, share, or export a copy.
+
+### Playlists
+
+1. Open **Playlists** and tap **＋** to create a playlist.
+2. Choose **Add** to select Library audio and Bot videos. You can also add items from their menus in Bot or Library.
+3. Reorder or remove items, then use the play button to listen in sequence.
+
+Under **Settings > Playlists**, choose whether playback starts from the beginning or resumes from the last position. The last position is retained even after closing the player. You can also choose whether to keep playlist entries or remove them when their original media is deleted.
+
+A saved playlist can be opened again later. The **playback queue** contains the items currently lined up to play.
 
 ### Security
 
@@ -52,7 +63,7 @@ Treat the token and `api_hash` as secrets. The app encrypts the saved credential
 
 ## Build from source
 
-The release application ID is `io.github.polarfox0317.sikboonge`, the minimum Android version is 8.0 (API 26), Android Gradle Plugin `9.2.1`, Gradle wrapper `9.4.1`, and Android SDK compile level `37`. The project targets 64-bit `arm64-v8a` and `x86_64` devices.
+The release application ID is `io.github.polarfox0317.sikboonge`, the minimum Android version is 8.0 (API 26), Android Gradle Plugin `9.2.1`, Gradle wrapper `9.9.1`, and Android SDK compile level `37`. The project targets 64-bit `arm64-v8a` and `x86_64` devices.
 
 You need a JDK 17 or newer and an Android SDK installation with the SDK Platform and build tools for API 37. From the repository root in PowerShell, build the release app and the separate debug development app with the checked-in Gradle wrapper:
 
