@@ -96,7 +96,7 @@ internal fun SettingsScreen(
             title = { Text("\uC624\uB514\uC624 \uC800\uC7A5 \uD615\uC2DD") },
             body = {
                 Text(
-                    "\uBCC0\uD658\uC758 \uC601\uC0C1 \uD30C\uC77C \uCD94\uCD9C\uACFC \uBD07 \uC800\uC7A5\uC5D0 \uD568\uAED8 \uC801\uC6A9\uB3FC\uC694.",
+                    "변환과 봇에서 저장하는 오디오에 함께 적용돼요.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -457,6 +457,11 @@ internal fun SettingsScreen(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                            .toggleable(
+                                value = autoCheckEnabled,
+                                role = Role.Switch,
+                                onValueChange = updateController::setAutoCheckEnabled,
+                            )
                             .testTag("settingsAutoCheck"),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -470,7 +475,7 @@ internal fun SettingsScreen(
                         }
                         Switch(
                             checked = autoCheckEnabled,
-                            onCheckedChange = updateController::setAutoCheckEnabled,
+                            onCheckedChange = null,
                         )
                     }
                     FilledTonalButton(

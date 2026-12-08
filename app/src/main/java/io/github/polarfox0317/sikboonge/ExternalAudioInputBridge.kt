@@ -3,18 +3,53 @@ package io.github.polarfox0317.sikboonge
 import org.drinkless.tdlib.TdApi
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Semaphore
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** All transitions run under the bridge worker lock; sealing and promotion are mutually exclusive. */
+internal class BridgeConnections {
+    // Allow a second group to finish headers while four clients have yet to send theirs.
+    // Each authenticated response retains its original worker and leaves the admission budget.
+    private val pending = mutableSetOf<Socket>()
+    private val active = mutableSetOf<Socket>()
+    val responses: Set<Socket> get() = active
+    private var sealed = false
+
+    fun admit(socket: Socket): Boolean = !sealed && pending.size < 8 && pending.add(socket)
+
+    fun authenticate(socket: Socket): Boolean {
+        if (sealed || active.size >= 4 || !pending.remove(socket)) return false
+        active.add(socket)
+        return true
+    }
+
+    fun seal(): List<Socket> {
+        sealed = true
+        return pending.toList()
+    }
+
+    fun finished(socket: Socket) {
+        pending.remove(socket)
+        active.remove(socket)
+    }
+}
+
+internal fun remainingHeaderMillis(deadlineNanos: Long, nowNanos: Long): Int {
+    val remaining = deadlineNanos - nowNanos
+    if (remaining <= 0L) throw SocketTimeoutException("Loopback request header expired")
+    return TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1L).toInt()
+}
 
 /** Serves seekable ranges to FFmpeg over loopback without staging the source video. */
 internal class ExternalAudioInputBridge private constructor(
     private val source: Source,
+    private val connections: BridgeConnections,
     private val onBytesTransferred: ((Long, Long, Long?) -> Unit)? = null,
 ) : AutoCloseable {
     private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
@@ -22,11 +57,8 @@ internal class ExternalAudioInputBridge private constructor(
     val inputUrl: String = "http://127.0.0.1:${server.localPort}$route"
     private val closed = AtomicBoolean(false)
     private val firstFailure = java.util.concurrent.atomic.AtomicReference<IncompleteMediaInputException?>(null)
-    private val sockets = ConcurrentHashMap.newKeySet<Socket>()
-    private val slots = Semaphore(4)
     private val workerLock = Object()
     private val workers = mutableSetOf<Thread>()
-    private var responseRequestsSealed = false
     private val closeFinished = java.util.concurrent.CountDownLatch(1)
 
     val isClosed: Boolean get() = closed.get()
@@ -53,11 +85,12 @@ internal class ExternalAudioInputBridge private constructor(
 
     /** FFmpeg may finish before a loopback worker reports that its HTTP body ended short. */
     private fun awaitResponsesFinished(cancelled: () -> Boolean) {
-        synchronized(workerLock) {
-            responseRequestsSealed = true
-            runCatching { server.close() }
+        val pending = synchronized(workerLock) { connections.seal() }
+        runCatching { server.close() }
+        pending.forEach { runCatching { it.close() } }
+        val timedOut = synchronized(workerLock) {
             val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(RESPONSE_DRAIN_TIMEOUT_SECONDS)
-            while ((workers.isNotEmpty() || sockets.isNotEmpty()) && !closed.get() && !cancelled()) {
+            while (connections.responses.isNotEmpty() && !closed.get() && !cancelled()) {
                 val remainingNanos = deadlineNanos - System.nanoTime()
                 if (remainingNanos <= 0L) break
                 val waitMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos).coerceAtLeast(1L)
@@ -70,56 +103,57 @@ internal class ExternalAudioInputBridge private constructor(
                     }
                 }
             }
-            if (cancelled() || closed.get()) {
-                throw java.io.InterruptedIOException("Telegram audio input was cancelled")
-            }
-            if (workers.isNotEmpty() || sockets.isNotEmpty()) {
-                val incomplete = IncompleteMediaInputException(source.context)
-                firstFailure.compareAndSet(null, incomplete)
-                sockets.forEach { runCatching { it.close() } }
-                throw firstFailure.get() ?: incomplete
-            }
+            if (cancelled() || closed.get()) throw java.io.InterruptedIOException("Telegram audio input was cancelled")
+            connections.responses.toList()
+        }
+        if (timedOut.isNotEmpty()) {
+            firstFailure.compareAndSet(null, IncompleteMediaInputException(source.context))
+            timedOut.forEach { runCatching { it.close() } }
+            throw requireNotNull(firstFailure.get())
         }
     }
 
     init {
         Thread({
             while (!closed.get()) {
-                val socket = try { server.accept() } catch (_: Exception) { break }
-                if (!slots.tryAcquire()) { runCatching { socket.close() }; continue }
-                sockets.add(socket)
-                synchronized(workerLock) {
-                    if (closed.get() || responseRequestsSealed) {
-                        sockets.remove(socket)
-                        socket.close()
-                        slots.release()
-                        workerLock.notifyAll()
-                    }
-                    else {
-                        val worker = Thread({
-                            try { serve(socket) } finally {
-                                sockets.remove(socket)
-                                slots.release()
-                                synchronized(workerLock) {
-                                    workers.remove(Thread.currentThread())
-                                    workerLock.notifyAll()
-                                }
+                val socket = try { server.accept() } catch (_: IOException) { break }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HEADER_TIMEOUT_SECONDS)
+                val started = try {
+                    synchronized(workerLock) {
+                        if (closed.get() || !connections.admit(socket)) false else {
+                            val worker = Thread({ serve(socket, deadline) }, "external-audio-input").apply { isDaemon = true }
+                            workers.add(worker)
+                            try {
+                                worker.start()
+                            } catch (error: Throwable) {
+                                workers.remove(worker)
+                                throw error
                             }
-                        }, "external-audio-input").apply { isDaemon = true }
-                        workers.add(worker)
-                        worker.start()
+                            true
+                        }
                     }
+                } catch (error: Throwable) {
+                    synchronized(workerLock) { connections.finished(socket) }
+                    runCatching { socket.close() }
+                    throw error
                 }
+                if (!started) runCatching { socket.close() }
             }
         }, "external-audio-loopback").apply { isDaemon = true; start() }
     }
 
-    private fun serve(socket: Socket) {
+    private fun serve(socket: Socket, deadline: Long) {
         try {
-            socket.soTimeout = SOURCE_READ_TIMEOUT_MS
-            val input = BufferedInputStream(socket.getInputStream())
+            // Bound each blocking refill by the original accept deadline, including partial lines.
+            val input = BufferedInputStream(object : FilterInputStream(socket.getInputStream()) {
+                override fun read(buffer: ByteArray, off: Int, len: Int): Int {
+                    socket.soTimeout = remainingHeaderMillis(deadline, System.nanoTime())
+                    return super.read(buffer, off, len)
+                }
+            })
             val request = readLine(input).split(' ')
-            if (request.size < 2 || request[0] !in setOf("GET", "HEAD") || request[1] != route) {
+            if (request.size != 3 || request[0] !in setOf("GET", "HEAD") || request[1] != route ||
+                request[2] !in setOf("HTTP/1.0", "HTTP/1.1")) {
                 respond(socket, 404, "Not Found", emptyMap())
                 return
             }
@@ -128,10 +162,23 @@ internal class ExternalAudioInputBridge private constructor(
             while (true) {
                 val line = readLine(input)
                 if (line.isEmpty()) break
-                require(++headers <= 50) { "Too many input headers" }
-                if (line.startsWith("Range:", true)) rangeHeader = line.substringAfter(':').trim()
+                val colon = line.indexOf(':')
+                require(++headers <= 50 && colon > 0 && HEADER_NAME.matches(line.substring(0, colon))) {
+                    "Invalid input headers"
+                }
+                if (line.substring(0, colon).equals("Range", ignoreCase = true)) {
+                    require(rangeHeader == null)
+                    rangeHeader = line.substringAfter(':').trim()
+                    val bounds = RANGE.matchEntire(rangeHeader)?.groupValues?.drop(1)
+                    require(bounds != null && bounds.all { it.isEmpty() || it.toLongOrNull() != null } &&
+                        (bounds[0].isNotEmpty() || (bounds[1].toLongOrNull() ?: 0L) > 0L)) { "Invalid source range" }
+                }
             }
-            if (closed.get()) throw IOException("External audio input was cancelled")
+            synchronized(workerLock) {
+                remainingHeaderMillis(deadline, System.nanoTime())
+                if (closed.get() || !connections.authenticate(socket)) return
+            }
+            socket.soTimeout = SOURCE_READ_TIMEOUT_MS
             val range = try { parseRange(rangeHeader, source.size()) } catch (_: UnsatisfiableRangeException) {
                 respond(socket, 416, "Range Not Satisfiable", mapOf("Content-Length" to "0"))
                 return
@@ -179,6 +226,11 @@ internal class ExternalAudioInputBridge private constructor(
             // Close the input socket; FFmpeg reports the source read failure to the session.
         } finally {
             runCatching { socket.close() }
+            synchronized(workerLock) {
+                connections.finished(socket)
+                workers.remove(Thread.currentThread())
+                workerLock.notifyAll()
+            }
         }
     }
 
@@ -201,12 +253,13 @@ internal class ExternalAudioInputBridge private constructor(
     private fun readLine(input: BufferedInputStream): String {
         val bytes = ByteArrayOutputStream()
         while (bytes.size() < MAX_HEADER_LINE_BYTES) {
-            val byte = input.read()
-            if (byte < 0 || byte == 10) break
-            if (byte != 13) bytes.write(byte)
+            when (val byte = input.read()) {
+                -1 -> throw java.io.EOFException("Incomplete input headers")
+                10 -> return bytes.toString(Charsets.US_ASCII.name()).removeSuffix("\r")
+                else -> bytes.write(byte)
+            }
         }
-        if (bytes.size() >= MAX_HEADER_LINE_BYTES) throw IOException("Input header too large")
-        return bytes.toString(Charsets.US_ASCII.name())
+        throw IOException("Input header too large")
     }
 
     private fun respond(socket: Socket, status: Int, reason: String, headers: Map<String, String>) {
@@ -225,8 +278,8 @@ internal class ExternalAudioInputBridge private constructor(
         }
         try {
             runCatching { server.close() }
+            val sockets = synchronized(workerLock) { connections.seal() + connections.responses }
             sockets.forEach { runCatching { it.close() } }
-            sockets.clear()
             runCatching { source.close() }
             val readers = synchronized(workerLock) { workers.toList() }
             var interrupted = false
@@ -342,11 +395,13 @@ internal class ExternalAudioInputBridge private constructor(
     }
 
     companion object {
+        private const val HEADER_TIMEOUT_SECONDS = 2L
         private const val MAX_HEADER_LINE_BYTES = 8192
         private const val SOURCE_READ_TIMEOUT_MS = 20_000
         private const val RESPONSE_DRAIN_TIMEOUT_SECONDS = 25L
         private const val RESPONSE_DRAIN_WAIT_SLICE_MS = 250L
         private const val FINAL_BYTE_CHECK_TIMEOUT_SECONDS = 10L
+        private val HEADER_NAME = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
         private val RANGE = Regex("bytes=(\\d*)-(\\d*)", RegexOption.IGNORE_CASE)
 
         private class UnsatisfiableRangeException : IOException("Unsatisfiable source range")
@@ -356,9 +411,17 @@ internal class ExternalAudioInputBridge private constructor(
             listedSize: Long,
             access: TdlibFileAccess,
             onBytesTransferred: ((Long, Long, Long?) -> Unit)? = null,
+        ): ExternalAudioInputBridge = forBot(fileId, listedSize, access, BridgeConnections(), onBytesTransferred)
+
+        fun forBot(
+            fileId: Int,
+            listedSize: Long,
+            access: TdlibFileAccess,
+            connections: BridgeConnections,
+            onBytesTransferred: ((Long, Long, Long?) -> Unit)? = null,
         ): ExternalAudioInputBridge {
             require(fileId > 0)
-            return ExternalAudioInputBridge(BotSource(fileId, listedSize.coerceAtLeast(0L), access), onBytesTransferred)
+            return ExternalAudioInputBridge(BotSource(fileId, listedSize.coerceAtLeast(0L), access), connections, onBytesTransferred)
         }
 
         private fun newOpaqueToken(): String = android.util.Base64.encodeToString(

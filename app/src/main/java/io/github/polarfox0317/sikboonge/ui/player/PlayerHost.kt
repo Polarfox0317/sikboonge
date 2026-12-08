@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -23,6 +24,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -34,6 +36,7 @@ import io.github.polarfox0317.sikboonge.UserFacingErrors
 import io.github.polarfox0317.sikboonge.ui.components.rememberMediaArtworkShape
 import io.github.polarfox0317.sikboonge.ui.state.AppActions
 import io.github.polarfox0317.sikboonge.ui.state.AppUiState
+import io.github.polarfox0317.sikboonge.ui.state.QueueItemUi
 import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
 import java.io.File
@@ -53,8 +56,7 @@ private val MiniPlayerProgressHeight = WavyProgressIndicatorDefaults.LinearConta
 private val MiniPlayerProgressBottomPadding = 6.dp
 private val MiniPlayerExtraHeight = 8.dp
 private val MiniPlayerHeight = MiniArtworkSize + AppDimens.itemSpacing * 2 + MiniPlayerExtraHeight
-// app choice: align the shared artwork after the standard accessible header action.
-private val PlayerHeaderHeight = 48.dp
+private val PlayerHeaderHeight = TopAppBarDefaults.TopAppBarExpandedHeight
 private const val WAVE_PLAYBACK_INTENT_TIMEOUT_MS = 1_000L
 
 internal data class PendingWavePlaybackIntent(
@@ -277,6 +279,7 @@ internal fun PlayerHost(
                                 hostCoordinates = hostCoordinates,
                                 tier = tier,
                                 isPreview = state.playerPreview != null,
+                                entry = state.playerPreview ?: state.queue.getOrNull(state.queueIndex),
                             )
                         } else {
                             MiniPlayer(
@@ -411,6 +414,7 @@ private fun ExpandedPlayer(
     hostCoordinates: Array<LayoutCoordinates?>,
     tier: WindowTier,
     isPreview: Boolean,
+    entry: QueueItemUi?,
     modifier: Modifier = Modifier,
 ) {
     val reportArtworkSlot = Modifier.onGloballyPositioned { slot ->
@@ -442,13 +446,19 @@ private fun ExpandedPlayer(
     }
     val stream = state.stream
     val empty = stream.source == PlaybackSource.NONE
-    // Saving needs a real bot handle and a settled player. A restored paused session shows the
-    // saved title but has no file handle yet, so its save button must stay inactive rather than
-    // appearing enabled and silently doing nothing.
-    val canSave = !isPreview && stream.source == PlaybackSource.BOT && stream.botFileId != null
+    val media = remember(entry, state.bot, state.history, state.conversion.result, stream.localAudioPath, actions) {
+        playerMenuMedia(state, entry, actions)
+    }
+    val canUseVideo = media.video?.let { state.bot.connected && !state.bot.busy && !it.needsForward } == true
+    val playlistName = remember(entry?.originPlaylistId, state.playlists) {
+        state.playlists.firstOrNull { it.id == entry?.originPlaylistId }?.name
+    }
+    val tags = media.audio?.tags ?: media.video?.tags.orEmpty()
     val currentPlayerSourceKey = playerSourceKey(stream)
-    val matchingBotDownload = state.downloads.firstOrNull { it.sourceBotFileId == stream.botFileId }
-    val saving = state.preparingPlayerSaveSourceKey == currentPlayerSourceKey || matchingBotDownload != null
+    val botFileId = media.video?.fileId ?: stream.botFileId
+    val matchingBotDownload = botFileId?.let { id -> state.downloads.firstOrNull { it.sourceBotFileId == id } }
+    val saving = state.preparingPlayerSaveSourceKey == currentPlayerSourceKey || matchingBotDownload != null ||
+        media.video?.messageId in state.preparingBotSaveMessageIds
     val saveProgressText = matchingBotDownload?.let(::libraryDownloadProgressText)
     Box(
         modifier.fillMaxSize()
@@ -460,16 +470,24 @@ private fun ExpandedPlayer(
             .padding(horizontal = AppDimens.contentHorizontalPadding(tier), vertical = AppDimens.itemSpacing),
         verticalArrangement = Arrangement.spacedBy(AppDimens.selectionBadgeInset),
       ) {
-        Row(
-            Modifier.fillMaxWidth().height(PlayerHeaderHeight).testTag("streamPlayerHeader"),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PlayerIconAction("플레이어 접기", R.drawable.ic_media_minimize,
-                { actions.setPlayerExpanded(false) }, modifier = Modifier.testTag("streamMinimize"))
-            Text(if (empty) "오디오 없음" else stream.title, style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f).testTag("streamExpandedHeader"),
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        CenterAlignedTopAppBar(
+            title = {
+                PlayerSourceTitle(entry?.sourceKind ?: stream.source, entry?.originPlaylistId != null, playlistName, tags)
+            },
+            modifier = Modifier.fillMaxWidth().testTag("streamPlayerHeader"),
+            navigationIcon = {
+                PlayerIconAction("플레이어 접기", R.drawable.ic_media_minimize,
+                    { actions.setPlayerExpanded(false) }, modifier = Modifier.testTag("streamMinimize"))
+            },
+            actions = {
+                key(entry?.entryId) {
+                    PlayerOptionsMenu(state, actions, entry, media, saving, canUseVideo)
+                }
+            },
+            expandedHeight = PlayerHeaderHeight,
+            windowInsets = WindowInsets(0, 0, 0, 0),
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+        )
         // Regular windows: artwork takes every bit of height the title and controls leave free.
         if (!compact) Box(Modifier.weight(1f).fillMaxWidth().then(reportArtworkSlot).testTag("streamArtworkSlot"))
         Column(
@@ -479,11 +497,24 @@ private fun ExpandedPlayer(
             verticalArrangement = Arrangement.spacedBy(AppDimens.selectionBadgeInset),
         ) {
             if (compact) Spacer(Modifier.fillMaxWidth().height(artworkSize).then(reportArtworkSlot))
-            Text(if (empty) "재생할 오디오를 선택해 주세요" else stream.title, style = MaterialTheme.typography.headlineSmallEmphasized,
-                maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
-            if (!empty) Text(playerStatus(stream), style = MaterialTheme.typography.bodyMedium,
+            if (!empty) {
+                Text(
+                    stream.title,
+                    style = MaterialTheme.typography.headlineSmallEmphasized,
+                    maxLines = if (compact) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("streamTrackTitle"),
+                )
+            }
+            Text(
+                if (empty) "재생할 오디오를 선택해 주세요" else if (isPreview && state.pausedDisplay == null) {
+                    "선택한 항목"
+                } else playerStatus(stream),
+                style = MaterialTheme.typography.bodyMedium,
                 modifier = reportStatus,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             stream.error?.let { raw ->
                 val context = when {
                     stream.source == PlaybackSource.LOCAL_AUDIO -> UserFacingErrors.Context.LOCAL_MEDIA
@@ -517,16 +548,21 @@ private fun ExpandedPlayer(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (canSave) {
+            if (media.audio != null || media.video != null || (!empty && !isPreview)) {
                 PlayerIconAction(
-                    if (saving) "오디오 저장 중" else "오디오 저장", R.drawable.ic_media_save,
-                    actions::onSaveStream, modifier = Modifier.testTag("streamSave"),
-                    enabled = !saving && stream.ready && stream.botFileId != null,
-                    busy = saving, stateDescription = saveProgressText,
+                    "다른 앱으로 재생",
+                    R.drawable.ic_media_external,
+                    onClick = {
+                        when {
+                            media.audio != null -> actions.onExternalPlayAudio(media.audio)
+                            media.video != null -> actions.onExternalPlayBotVideo(media.video)
+                            else -> actions.onExternalPlayStream()
+                        }
+                    },
+                    modifier = Modifier.testTag("streamExternalPlay"),
+                    enabled = media.video == null || canUseVideo,
                 )
             }
-            if (!empty && !isPreview) PlayerIconAction("다른 앱으로 재생", R.drawable.ic_media_external, actions::onExternalPlayStream,
-                modifier = Modifier.testTag("streamExternalPlay"))
             PlayerIconAction("재생 대기열", R.drawable.ic_media_queue, actions::onShowQueue,
                 modifier = Modifier.testTag("streamQueue"))
         }
@@ -579,15 +615,16 @@ private fun PlayerTimeline(
                 },
             )
         }
+        val timeStyle = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatTime(if (seeking) slider.value.toLong() else position), style = MaterialTheme.typography.labelSmall)
+            Text(formatTime(if (seeking) slider.value.toLong() else position), style = timeStyle)
             Text(if (duration > 0L) formatTime(duration) else "실시간 오디오",
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                style = timeStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun PlayerTransportGroup(
     state: AppUiState,
@@ -608,7 +645,7 @@ internal fun PlayerTransportGroup(
     val requestedForward = if (position > Long.MAX_VALUE - 10_000L) Long.MAX_VALUE else position + 10_000L
     val forward = if (stream.durationMs > 0L) requestedForward.coerceAtMost(stream.durationMs) else requestedForward
     BoxWithConstraints(modifier.fillMaxWidth().testTag("streamPlayerTransportRow")) {
-        // Keep a single row and preserve 48dp button targets whenever the row can fit them.
+        // Keep one row when five accessible touch targets fit.
         val naturalActionSize = IconButtonDefaults.mediumContainerSize()
         val naturalWidth = naturalActionSize.width * 4 + 80.dp + 4.dp * 4
         // Fit in whole pixels: Row rounds each button and gap, so the sum must use the same rounding.
@@ -621,12 +658,11 @@ internal fun PlayerTransportGroup(
             side * 4 + play + (4.dp * scale).roundToPx() * 4
         }
         val minimumTargetScale = 0.6f // At this scale all five visual sizes are at most 48dp.
-        val minimumTargetWidth = fittedWidth(minimumTargetScale)
-        val uniformFallback = fitWidth < minimumTargetWidth
-        // Last resort below five 48dp targets: shrink by a small extra margin to absorb rounding.
-        val fallbackScale = ((fitWidth - 4).coerceAtLeast(0).toFloat() / minimumTargetWidth).coerceIn(0f, 1f)
-        val scale = if (uniformFallback) {
-            minimumTargetScale * fallbackScale
+        val targetSize = 48.dp
+        val minimumButtonWidth = with(pixelDensity) { targetSize.roundToPx() } * 5
+        val wraps = fitWidth < minimumButtonWidth
+        val scale = if (fitWidth < fittedWidth(minimumTargetScale)) {
+            minimumTargetScale
         } else if (fittedWidth(nominalScale) > fitWidth) {
             var low = minimumTargetScale
             var high = nominalScale
@@ -636,40 +672,43 @@ internal fun PlayerTransportGroup(
             }
             if (fittedWidth(low) <= fitWidth && low > 0f) low else nominalScale
         } else nominalScale
-        val targetFloor = if (uniformFallback) 48.dp * fallbackScale else 48.dp
-        val sideLayoutSize = maxOf(naturalActionSize.width * scale, targetFloor)
-        val playLayoutSize = maxOf(80.dp * scale, targetFloor)
+        val sideLayoutSize = maxOf(naturalActionSize.width * scale, targetSize)
+        val playLayoutSize = maxOf(80.dp * scale, targetSize)
+        val gap = if (wraps) 4.dp else with(pixelDensity) {
+            val remaining = (fitWidth - sideLayoutSize.roundToPx() * 4 - playLayoutSize.roundToPx()).coerceAtLeast(0)
+            minOf((4.dp * scale).roundToPx(), remaining / 4).toDp()
+        }
         val actionSize = Modifier.size(sideLayoutSize, sideLayoutSize)
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides targetFloor) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp * scale, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PlayerIconAction("10초 뒤로", R.drawable.ic_media_seek_back_10, { actions.onSeek(back) },
-                    modifier = actionSize.align(Alignment.CenterVertically).testTag("streamSeekBack10"),
-                    enabled = enabled, interactionSource = backSource, iconSize = 28.dp * scale)
-                PlayerIconAction("이전", R.drawable.ic_media_skip_previous, actions::onPlayPrevious,
-                    modifier = actionSize.align(Alignment.CenterVertically).testTag("streamPrevious"),
-                    enabled = canPlayPrevious(state, position), interactionSource = previousSource, iconSize = 28.dp * scale)
-                PlayerTransport(
-                    stream = stream,
-                    actions = actions,
-                    modifier = Modifier.align(Alignment.CenterVertically).size(playLayoutSize),
-                    large = true,
-                    interactionSource = playSource,
-                    scale = scale,
-                    wavePlayingPresentation = wavePlayingPresentation,
-                    onWavePlayingRequested = onWavePlayingRequested,
-                )
-                PlayerIconAction("다음", R.drawable.ic_media_skip_next, actions::onPlayNext,
-                    modifier = actionSize.align(Alignment.CenterVertically).testTag("streamNext"),
-                    enabled = canPlayNext(state),
-                    interactionSource = nextSource, iconSize = 28.dp * scale)
-                PlayerIconAction("10초 앞으로", R.drawable.ic_media_seek_forward_10, { actions.onSeek(forward) },
-                    modifier = actionSize.align(Alignment.CenterVertically).testTag("streamSeekForward10"),
-                    enabled = enabled, interactionSource = forwardSource, iconSize = 28.dp * scale)
-            }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(AppDimens.metadataSpacing),
+            itemVerticalAlignment = Alignment.CenterVertically,
+            maxItemsInEachRow = if (wraps) 3 else 5,
+        ) {
+            PlayerIconAction("10초 뒤로", R.drawable.ic_media_seek_back_10, { actions.onSeek(back) },
+                modifier = actionSize.align(Alignment.CenterVertically).testTag("streamSeekBack10"),
+                enabled = enabled, interactionSource = backSource, iconSize = 28.dp * scale)
+            PlayerIconAction("이전", R.drawable.ic_media_skip_previous, actions::onPlayPrevious,
+                modifier = actionSize.align(Alignment.CenterVertically).testTag("streamPrevious"),
+                enabled = canPlayPrevious(state, position), interactionSource = previousSource, iconSize = 28.dp * scale)
+            PlayerTransport(
+                stream = stream,
+                actions = actions,
+                modifier = Modifier.align(Alignment.CenterVertically).size(playLayoutSize),
+                large = true,
+                interactionSource = playSource,
+                scale = scale,
+                wavePlayingPresentation = wavePlayingPresentation,
+                onWavePlayingRequested = onWavePlayingRequested,
+            )
+            PlayerIconAction("다음", R.drawable.ic_media_skip_next, actions::onPlayNext,
+                modifier = actionSize.align(Alignment.CenterVertically).testTag("streamNext"),
+                enabled = canPlayNext(state),
+                interactionSource = nextSource, iconSize = 28.dp * scale)
+            PlayerIconAction("10초 앞으로", R.drawable.ic_media_seek_forward_10, { actions.onSeek(forward) },
+                modifier = actionSize.align(Alignment.CenterVertically).testTag("streamSeekForward10"),
+                enabled = enabled, interactionSource = forwardSource, iconSize = 28.dp * scale)
         }
     }
 }
@@ -745,7 +784,10 @@ private fun PlayerIconAction(
     }
 }
 
-private fun playerStatus(stream: StreamingState): String = when {
+internal fun playerStatus(stream: StreamingState): String = when {
+    stream.error != null -> "재생 오류"
+    stream.resolving -> "재생 준비 중"
+    stream.buffering -> "버퍼링 중"
     stream.playing -> "재생 중"
     stream.ended -> "재생 종료"
     stream.ready -> "일시정지됨"

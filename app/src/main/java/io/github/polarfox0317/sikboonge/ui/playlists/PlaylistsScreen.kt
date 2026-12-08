@@ -242,11 +242,9 @@ private fun PlaylistGrid(
             } else if (state.playlists.isEmpty()) {
                 item(key = "playlists-empty", span = { GridItemSpan(maxLineSpan) }) {
                     EmptyState(
-                        title = "아직 재생목록이 없어요.",
-                        body = "봇이나 보관함에서 나만의 재생 순서를 만들어 보세요.",
-                        actionLabel = "새 재생목록 만들기",
-                        onAction = actions::onRequestCreatePlaylist,
-                        modifier = Modifier.testTag("playlistsEmpty").padding(vertical = AppDimens.itemSpacing),
+                        title = "재생목록 없음",
+                        body = "추가 버튼을 눌러 새 재생목록을 만들 수 있어요.",
+                        modifier = Modifier.testTag("playlistsEmpty"),
                     )
                 }
             }
@@ -580,12 +578,11 @@ private fun PlaylistDetail(
             }
             if (displayedRows.isEmpty() && playlist.entries.isEmpty()) {
                 item(key = "playlist-detail-empty") {
-                    EmptyState("아직 항목이 없어요.", "항목 추가에서 보관함과 봇을 함께 선택할 수 있어요.")
+                    EmptyState("재생할 항목 없음", "추가에서 보관함과 봇의 오디오를 선택할 수 있어요.")
                 }
             } else if (displayedRows.isEmpty() && query.isNotBlank() && !state.playlistReordering) {
                 item(key = "playlist-search-empty") {
-                    Text("검색 결과가 없어요.", style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = AppDimens.itemSpacing))
+                    EmptyState("검색 결과 없음", "다른 제목으로 검색해 보세요.")
                 }
             } else if (displayedRows.isEmpty()) {
                 item(key = "playlist-detail-loading") {

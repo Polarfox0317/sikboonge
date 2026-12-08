@@ -172,7 +172,7 @@ internal fun ListQueryControls(
     modifier: Modifier = Modifier,
     tagVocabulary: List<String> = emptyList(),
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing)) {
         if (tagVocabulary.isNotEmpty()) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -121,7 +121,7 @@ internal fun LibraryScreen(
                     start = contentPadding.calculateStartPadding(direction) + horizontalPadding,
                     end = contentPadding.calculateEndPadding(direction) + horizontalPadding,
                 ),
-                verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+                verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing),
             ) {
                 ListSearchControl(
                     query = state.libraryQuery,

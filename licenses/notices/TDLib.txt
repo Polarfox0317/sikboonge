@@ -1,5 +1,11 @@
-TDLib Android Core 0.1.1 local package evidence
-===== Original POM =====
+TDLib Android Core 0.1.3 / TDLib 1.8.71
+Boost Software License 1.0 (TDLib). OpenSSL 3.5.9 uses Apache-2.0.
+Distribution: https://github.com/AkashPriyadarshii/tdlib-android/releases/tag/v0.1.3
+Packaging source: https://github.com/AkashPriyadarshii/tdlib-android/tree/2151fe172d6e28a2d2eaf9fe86dd96f861b95064
+TDLib source: https://github.com/tdlib/td/tree/e7ac61dd69409c31b3c8c7367b33b07eecce701f
+AAR SHA-256: 07d3bde91234269fc022a21b117825be9dcda27ca0e7c19fd065db997548f0c8
+The above TDLib commit string is present in the arm64-v8a and x86_64 libraries.
+Original POM:
 <?xml version="1.0" encoding="UTF-8"?>
 <project xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd" xmlns="http://maven.apache.org/POM/4.0.0"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -11,7 +17,7 @@ TDLib Android Core 0.1.1 local package evidence
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.tdlib-android</groupId>
   <artifactId>core</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.3</version>
   <packaging>aar</packaging>
   <name>tdlib-android-core</name>
   <description>Community-maintained TDLib prebuilt AAR for Android. Auto-updated. Zero build steps.</description>
@@ -44,8 +50,3 @@ TDLib Android Core 0.1.1 local package evidence
     </dependency>
   </dependencies>
 </project>
-
-===== AAR license/notice metadata entries =====
-META-INF/com/android/build/gradle/aar-metadata.properties (156 bytes)
-
-The package metadata does not pin TDLib source commit or native dependency source identifiers. The upstream TDLib core license is provided separately as BSL-1.0.txt.

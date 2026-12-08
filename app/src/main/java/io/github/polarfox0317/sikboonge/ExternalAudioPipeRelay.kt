@@ -13,11 +13,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Pumps the growing spool into a non-seekable ContentResolver pipe with cancellable writes. */
 internal class ExternalAudioPipeRelay(
     private val reader: BotStreamSessions.ReadLease,
-    private val readSide: ParcelFileDescriptor,
     private val writeSide: ParcelFileDescriptor,
 ) : AutoCloseable {
     private val stopped = AtomicBoolean(false)
-    private val finished = AtomicBoolean(false)
+    private val writerClosed = AtomicBoolean(false)
 
     fun start() {
         Thread({ pump() }, "external-audio-content-pipe").apply { isDaemon = true; start() }
@@ -59,21 +58,24 @@ internal class ExternalAudioPipeRelay(
         } catch (_: Exception) {
             if (!stopped.get()) failure = "audio pipe stopped"
         } finally {
-            finished.set(true)
-            if (failure == null && !stopped.get()) runCatching { writeSide.close() }
-            else runCatching { writeSide.closeWithError(failure ?: "audio session cancelled") }
-            reader.close()
+            try {
+                finishWriter(failure ?: if (stopped.get() || reader.isCancelled()) "audio session cancelled" else null)
+            } finally {
+                reader.close()
+            }
+        }
+    }
+
+    private fun finishWriter(error: String?) {
+        if (writerClosed.compareAndSet(false, true)) runCatching {
+            if (error == null) writeSide.close() else writeSide.closeWithError(error)
         }
     }
 
     override fun close() {
-        if (!stopped.compareAndSet(false, true)) return
-        runCatching { writeSide.closeWithError("audio session cancelled") }
-        runCatching { readSide.close() }
-        reader.close()
+        stopped.set(true)
+        finishWriter("audio session cancelled")
     }
-
-    fun isFinished(): Boolean = finished.get()
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun configureNonBlockingWriter() {

@@ -95,7 +95,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     private val videos = linkedMapOf<Long, BotVideo>()
     private val restoredVideoMessages = mutableSetOf<Long>()
     private val tombstonedMessages = mutableSetOf<BotMessageKey>()
-    private val pendingDeletions = mutableSetOf<BotMessageKey>()
+    private val pendingDeletions = mutableListOf<Set<BotMessageKey>>()
     private val protectedSharedFiles = mutableSetOf<Int>()
     private val deleteAfterLease = mutableSetOf<Int>()
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -242,8 +242,9 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                             }
                         }
                     }
-                    val pageRows = page.first.map { row ->
-                        BotRuntime.videos[row.messageId]?.takeIf { it.chatId == row.chatId } ?: row
+                    val pageRows = page.first.mapNotNull { row ->
+                        if (isMessageBlockedLocked(BotMessageKey(row.chatId, row.messageId))) null
+                        else BotRuntime.videos[row.messageId]?.takeIf { it.chatId == row.chatId } ?: row
                     }
                     val merged = if (reset) pageRows else {
                         (videos + pageRows).distinctBy { BotMessageKey(it.chatId, it.messageId) }
@@ -1341,7 +1342,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         val indexed = synchronized(lock) {
             val rows = BotInboxDeletionPolicy.refreshRows(
                 videos.values.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId }),
-                chatId, tombstonedMessages + pendingDeletions, METADATA_REFRESH_LIMIT,
+                chatId, tombstonedMessages + pendingDeletions.flatten(), METADATA_REFRESH_LIMIT,
             )
             (if (forceRefresh) rows else BotThumbnailPolicy.rowsNeedingMetadata(rows) {
                 BotVideoThumbnailData.hasRenderableCache(context, it.thumbnailPath)
@@ -1474,6 +1475,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             if (fromPairedChat) recordReceiveDiagnostic("$source · $contentKind · 연결한 계정의 메시지가 아니어서 제외했어요.")
             return
         }
+        val scope = catalogScopeId() ?: return
         if (fromPairedChat && !metadataRefresh) recordReceiveDiagnostic("$source · $contentKind · 영상 형식 확인 중이에요.")
         val media = BotMediaClassifier.classify(message.content)
         if (media == null) {
@@ -1516,39 +1518,44 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             thumbnailFileId = media.thumbnailFile?.id ?: 0,
             thumbnailBase64 = BotVideoThumbnailData.encodeMini(media.minithumbnail),
         )
-        val indexed = synchronized(lock) { videos.values.map { it.messageId to it.fileId }.toSet() }
-        val duplicate = BotInboxPolicy.isDuplicateMedia(message.id, media.file.id, indexed)
-        val previous = synchronized(lock) { videos[video.messageId] }
-        val mergedVideo = video.mergeThumbnailMetadata(previous)
-        val admission = synchronized(lock) {
+        val admitted = synchronized(lock) {
             val key = BotMessageKey(video.chatId, video.messageId)
-            if (isMessageBlockedLocked(key)) return@synchronized null
+            if (scope != catalogScopeId() || isMessageBlockedLocked(key)) return
+            val previous = videos[video.messageId]
+            val mergedVideo = video.mergeThumbnailMetadata(previous)
+            // A reconnect forgets in-memory tombstones. Make the scoped catalog commit the
+            // admission decision before any file, UI row or playback observer sees the message.
+            val accepted = try {
+                store.upsertCatalogVideo(scope, mergedVideo, legacyCatalogImportAllowed)
+            } catch (_: Exception) {
+                publish { copy(error = "받은 영상을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.") }
+                return
+            }
+            if (!accepted || scope != catalogScopeId()) return
             files[video.fileId] = media.file
             videos[video.messageId] = mergedVideo
             restoredVideoMessages += video.messageId
             deleteAfterLease.remove(video.fileId)
             if (video.thumbnailFileId > 0) deleteAfterLease.remove(video.thumbnailFileId)
             lock.notifyAll()
-            emptyList<BotVideo>() to videos.values.toList()
+            val duplicate = previous?.fileId == video.fileId && video.fileId > 0
+            val diagnostic = if (metadataRefresh) "저장된 영상의 미리보기 정보를 새로 확인했어요."
+                else if (duplicate) "$source · $contentKind · 이미 목록에 등록된 메시지예요."
+                else "$source · $contentKind · 영상 목록에 추가했어요."
+            if (!metadataRefresh) logReceiveDiagnostic(diagnostic)
+            publish {
+                copy(
+                    videos = BotRuntime.videos.values.toList(),
+                    status = if (duplicate || metadataRefresh) status else "새 영상이 도착했어요.",
+                    receiveDiagnostic = if (metadataRefresh) receiveDiagnostic else diagnostic,
+                    error = if (metadataRefresh) error else null,
+                )
+            }
+            mergedVideo to previous?.thumbnailPath
         }
-        if (admission == null) return
-        val evicted = admission.first
-        evicted.forEach { it.thumbnailPath?.let(::deleteThumbnailCache) }
-        previous?.thumbnailPath?.takeIf { it != mergedVideo.thumbnailPath }?.let(::deleteThumbnailCache)
-        if (previous != mergedVideo) persistCatalogVideo(context, mergedVideo)
-        val diagnostic = if (metadataRefresh) "저장된 영상의 미리보기 정보를 새로 확인했어요."
-            else if (duplicate) "$source · $contentKind · 이미 목록에 등록된 메시지예요."
-            else "$source · $contentKind · 영상 목록에 추가했어요."
-        if (!metadataRefresh) logReceiveDiagnostic(diagnostic)
-        publish {
-            copy(
-                videos = synchronized(lock) { BotRuntime.videos.values.toList() },
-                status = if (duplicate || metadataRefresh) status else "새 영상이 도착했어요.",
-                receiveDiagnostic = if (metadataRefresh) receiveDiagnostic else diagnostic,
-                error = if (metadataRefresh) error else null,
-            )
-        }
-        if (!BotVideoThumbnailData.hasRenderableCache(context, mergedVideo.thumbnailPath)) {
+        val (mergedVideo, previousThumbnail) = admitted
+        previousThumbnail?.takeIf { it != mergedVideo.thumbnailPath }?.let(::deleteThumbnailCache)
+        if (scope == catalogScopeId() && !BotVideoThumbnailData.hasRenderableCache(context, mergedVideo.thumbnailPath)) {
             media.thumbnailFile?.let { startThumbnailDownload(context, mergedVideo, it) }
         }
     }
@@ -1564,7 +1571,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     }
 
     private fun isMessageBlockedLocked(key: BotMessageKey): Boolean =
-        key in tombstonedMessages || key in pendingDeletions
+        key in tombstonedMessages || pendingDeletions.any { key in it }
 
     /** Remove selected inbox rows locally. This never asks Telegram to delete remote messages. */
     fun removeVideos(context: Context, messageIds: Set<Long>, onComplete: (String?) -> Unit = {}) {
@@ -1576,30 +1583,28 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             return
         }
 
-        val chatHint = synchronized(lock) {
-            pairedChatId.takeIf { it > 0L }
-                ?: videos.values.firstOrNull { it.messageId in ids }?.chatId?.takeIf { it > 0L }
+        val error = "영상을 삭제하지 못했어요. 잠시 후 다시 시도해 주세요."
+        val request = synchronized(lock) {
+            val scope = catalogScopeId() ?: return@synchronized null
+            val keys = BotInboxDeletionPolicy.keys(pairedChatId, ids)
+            pendingDeletions.add(keys)
+            Triple(scope, pairedChatId, keys)
         }
-        val initiallyPending = BotInboxDeletionPolicy.keys(chatHint ?: 0L, ids)
-        synchronized(lock) { pendingDeletions.addAll(initiallyPending) }
+        if (request == null) {
+            mainHandler.post { onComplete(error) }
+            return
+        }
+        val (scope, chatId, keys) = request
         io.execute {
-            var pendingKeys = initiallyPending
             try {
                 val store = BotPrivateStore(app)
-                val chatId = chatHint
-                    ?: store.pairedChatId.takeIf { it > 0L }
-                    ?: store.videos.firstOrNull { it.messageId in ids }?.chatId?.takeIf { it > 0L }
-                    ?: throw IllegalStateException("paired chat unavailable")
-                val keys = BotInboxDeletionPolicy.keys(chatId, ids)
-                pendingKeys = keys
-                synchronized(lock) { pendingDeletions.addAll(keys) }
-
-                // The encrypted row list and tombstones are committed before visible state changes.
-                val scope = catalogScopeId() ?: throw IllegalStateException("paired account unavailable")
-                val persistedRemoved = store.deleteCatalogVideos(scope, chatId, ids, legacyCatalogImportAllowed)
-                // Keep the legacy snapshot's tombstones current for startup paths that run before TDLib reveals bot identity.
-                store.removeVideos(chatId, ids)
                 val cleanup = synchronized(lock) {
+                    check(scope == catalogScopeId() && pendingDeletions.any { it === keys })
+                    val persistedRemoved = store.deleteCatalogVideos(scope, chatId, ids, legacyCatalogImportAllowed)
+                    // The committed catalog is authoritative. Mirror the tombstone for older startup paths.
+                    runCatching { store.removeVideos(chatId, ids) }.onFailure {
+                        logReceiveDiagnostic("저장된 영상 삭제 기록을 이전 보관함에 반영하지 못했어요.")
+                    }
                     val removedFromRuntime = videos.values.filter { BotMessageKey(it.chatId, it.messageId) in keys }
                     val removedByKey = (persistedRemoved + removedFromRuntime)
                         .associateBy { BotMessageKey(it.chatId, it.messageId) }.values.toList()
@@ -1635,22 +1640,23 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                     val remainingThumbnailPaths = remainingRows.mapNotNullTo(mutableSetOf()) { it.thumbnailPath }
                     val thumbnailPaths = removedByKey.mapNotNull { it.thumbnailPath }
                         .filterNot { it in remainingThumbnailPaths }.distinct()
-                    pendingDeletions.removeAll(keys)
+                    pendingDeletions.removeAll { it === keys }
+                    publish { copy(videos = remainingRows, error = null) }
                     lock.notifyAll()
-                    Triple(remainingRows, deleteNow.toList(), thumbnailPaths)
+                    deleteNow.toList() to thumbnailPaths
                 }
 
-                cleanup.third.forEach(::deleteThumbnailCache)
-                cleanup.second.forEach { fileId -> runCatching { deleteLocalFile(fileId) } }
-                publish { copy(videos = cleanup.first, error = null) }
+                if (scope == catalogScopeId()) {
+                    cleanup.second.forEach(::deleteThumbnailCache)
+                    cleanup.first.forEach { fileId -> runCatching { deleteLocalFile(fileId) } }
+                }
                 mainHandler.post { onComplete(null) }
             } catch (_: Exception) {
                 synchronized(lock) {
-                    pendingDeletions.removeAll(pendingKeys)
+                    pendingDeletions.removeAll { it === keys }
+                    if (scope == catalogScopeId()) publish { copy(videos = BotRuntime.videos.values.toList(), error = error) }
                     lock.notifyAll()
                 }
-                val error = "영상을 삭제하지 못했어요. 잠시 후 다시 시도해 주세요."
-                publish { copy(error = error) }
                 mainHandler.post { onComplete(error) }
             }
         }
@@ -2124,12 +2130,16 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     }
 
     private fun startThumbnailDownload(context: Context, video: BotVideo, thumbnail: TdApi.File) {
-        if (thumbnail.id <= 0 || !ready || isMessageBlocked(video.chatId, video.messageId) ||
+        if (thumbnail.id <= 0 ||
             BotMediaClassifier.listedFileSize(thumbnail) > BotVideoThumbnailData.MAX_BYTES) return
-        val owner = client ?: return
-        synchronized(lock) {
+        val owner = synchronized(lock) {
+            val activeClient = client ?: return
+            val current = videos[video.messageId]
+            if (!ready || current?.chatId != video.chatId || current.thumbnailFileId != thumbnail.id ||
+                isMessageBlockedLocked(BotMessageKey(video.chatId, video.messageId))) return
             files[thumbnail.id] = thumbnail
             if (!thumbnailDownloads.add(thumbnail.id)) return
+            activeClient
         }
         if (thumbnail.local.isDownloadingCompleted && thumbnail.local.path.isNotBlank()) {
             synchronized(lock) { thumbnailDownloads.remove(thumbnail.id) }

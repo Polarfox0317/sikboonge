@@ -62,20 +62,25 @@ internal fun MediaTile(
     ) {
         Column(
             Modifier.padding(AppDimens.itemSpacing),
-            verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+            verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing),
         ) {
             Box(Modifier.fillMaxWidth()) {
                 thumbnail(Modifier.fillMaxWidth().aspectRatio(1f).clip(artworkShape))
                 if (selected) SelectionBadge(Modifier)
             }
-            Text(title, style = MaterialTheme.typography.titleSmall,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(meta, style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (tags.isNotEmpty()) {
-                Text(tags.joinToString(" ") { "#$it" }, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, color = colors.primary,
-                    style = MaterialTheme.typography.labelSmall)
+            val supportingColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
+            Column(verticalArrangement = Arrangement.spacedBy(AppDimens.metadataSpacing)) {
+                Text(title, style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (meta.isNotBlank()) {
+                    Text(meta, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = supportingColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (tags.isNotEmpty()) {
+                    Text(tags.joinToString(" ") { "#$it" }, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, color = supportingColor,
+                        style = MaterialTheme.typography.labelSmall)
+                }
             }
             if (!selectionMode) actions()
         }

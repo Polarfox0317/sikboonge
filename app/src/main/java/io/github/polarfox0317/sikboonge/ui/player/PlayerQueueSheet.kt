@@ -1,6 +1,8 @@
 package io.github.polarfox0317.sikboonge.ui.player
 
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,11 +23,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import io.github.polarfox0317.sikboonge.PlaybackSource
 import io.github.polarfox0317.sikboonge.PlayerArtwork
 import io.github.polarfox0317.sikboonge.R
 import io.github.polarfox0317.sikboonge.ui.components.rememberMediaArtworkShape
@@ -37,6 +41,10 @@ import kotlin.math.abs
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded),
+    )
     val listState = rememberLazyListState()
     val latestState by rememberUpdatedState(state)
     val latestActions by rememberUpdatedState(actions)
@@ -51,6 +59,9 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
     val elevationPx = with(density) { 6.dp.toPx() }
     val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
     val effects = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
+    val currentIndex = state.resumableQueueIndex.takeIf { it in state.queue.indices } ?: state.queueIndex
+    val currentStream = state.playerDisplayStream
+    val canReorder = state.queue.size > 1
 
     fun finishDrag() { draggedKey = null; pendingMoveTo = null }
     fun moveAcrossNeighbor() {
@@ -70,9 +81,9 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
     }
 
     LaunchedEffect(Unit) {
-        if (state.queueIndex in state.queue.indices) listState.scrollToItem(state.queueIndex)
+        if (currentIndex in state.queue.indices) listState.scrollToItem(currentIndex)
     }
-    LaunchedEffect(state.queueEditing) { if (!state.queueEditing) finishDrag() }
+    LaunchedEffect(state.queueEditing) { finishDrag() }
     LaunchedEffect(draggedKey) {
         while (draggedKey != null) {
             withFrameNanos { }
@@ -92,17 +103,17 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
     // ModalBottomSheet owns system insets; the content adds no navigation padding.
     ModalBottomSheet(
         onDismissRequest = actions::onHideQueue,
+        sheetState = sheetState,
         sheetGesturesEnabled = draggedKey == null,
-        modifier = Modifier.testTag("queueSheet"),
+        modifier = Modifier.fillMaxHeight().testTag("queueSheet"),
     ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = AppDimens.itemSpacing, vertical = AppDimens.itemSpacing),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("재생 대기열", style = MaterialTheme.typography.titleLarge)
-                Text("${state.queue.size}개", style = MaterialTheme.typography.labelLarge,
+            Column(Modifier.weight(1f)) {
+                Text("재생 대기열", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                Text("${state.queue.size}개", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (state.queueEditing) TextButton(
@@ -114,15 +125,15 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
         }
         LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
             itemsIndexed(state.queue, key = { _, item -> item.entryId }) { index, item ->
-                val current = index == state.queueIndex
+                val current = index == currentIndex
                 val dragging = draggedKey == item.entryId
                 val colors = MaterialTheme.colorScheme
                 val rowShape = MaterialTheme.shapes.medium
                 var handleCoordinates by remember(item.entryId) { mutableStateOf<LayoutCoordinates?>(null) }
-                val accessibilityMoves = if (state.queueEditing) buildList {
+                val accessibilityMoves = buildList {
                     if (index > 0) add(CustomAccessibilityAction("위로 이동") { actions.onMoveQueueItem(index, index - 1); true })
                     if (index < state.queue.lastIndex) add(CustomAccessibilityAction("아래로 이동") { actions.onMoveQueueItem(index, index + 1); true })
-                } else emptyList()
+                }
                 ListItem(
                     onClick = { if (state.queueEditing) actions.onToggleQueueSelection(item.entryId) else actions.onPlayQueueItem(index) },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
@@ -141,16 +152,20 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (state.queueEditing) Checkbox(checked = item.entryId in state.queueSelectedKeys, onCheckedChange = null)
                             PlayerArtwork(item.artworkPath, item.artworkBase64,
-                                Modifier.size(40.dp).clip(rememberMediaArtworkShape(current && state.stream.playing)))
+                                Modifier.size(40.dp).clip(rememberMediaArtworkShape(current && currentStream.playing)))
                         }
                     },
-                    trailingContent = if (state.queueEditing) ({
+                    trailingContent = if (canReorder) ({
                         Box(Modifier.size(48.dp)
                             .semantics { contentDescription = "순서 바꾸기"; customActions = accessibilityMoves }
                             .onGloballyPositioned { handleCoordinates = it }
+                            // Consume taps on the handle before the row can start playback.
+                            .pointerInput(Unit) { detectTapGestures { } }
                             .pointerInput(item.entryId) {
                                 detectDragGestures(
-                                    onDragStart = { start ->
+                                    orientationLock = Orientation.Vertical,
+                                    onDragStart = { down, _, _ ->
+                                        val start = down.position
                                         previousPointerY = handleCoordinates?.takeIf { it.isAttached }?.localToRoot(start)?.y ?: start.y
                                         val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == item.entryId }
                                         if (info != null) {
@@ -158,7 +173,7 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
                                             dragHeight = info.size.toFloat(); pendingMoveTo = null
                                         }
                                     },
-                                    onDragEnd = ::finishDrag,
+                                    onDragEnd = { finishDrag() },
                                     onDragCancel = ::finishDrag,
                                     onDrag = { change, delta ->
                                         change.consume()
@@ -172,9 +187,14 @@ internal fun PlayerQueueSheet(state: AppUiState, actions: AppActions) {
                                     },
                                 )
                             }, contentAlignment = Alignment.Center) {
-                            Icon(painterResource(R.drawable.ic_drag_handle), null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+                            Icon(painterResource(R.drawable.ic_menu), null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
                         }
-                    }) else if (current) ({ Text("재생 중", style = MaterialTheme.typography.labelMedium) }) else null,
+                    }) else null,
+                    supportingContent = if (current && !state.queueEditing) ({
+                        Text(if (currentStream.source == PlaybackSource.NONE ||
+                            (state.stream.source == PlaybackSource.NONE && state.pausedDisplay == null)
+                        ) "선택한 항목" else playerStatus(currentStream))
+                    }) else null,
                     colors = when {
                         dragging -> ListItemDefaults.colors(containerColor = colors.surfaceContainerHighest)
                         current -> ListItemDefaults.colors(containerColor = colors.secondaryContainer,

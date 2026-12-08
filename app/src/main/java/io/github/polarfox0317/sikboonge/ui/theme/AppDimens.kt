@@ -22,9 +22,9 @@ internal object AppDimens {
     val itemSpacing = 16.dp
     // app choice: spacing between rows of a compact text list.
     val listItemSpacing = 8.dp
+    val metadataSpacing = 4.dp
     // app choice: a compact, square artwork beside media metadata.
     val mediaThumbnailSize = 88.dp
-    // app choice: decorative empty-state artwork with clear visual presence.
     val emptyStateShapeSize = 120.dp
     // app choice: inset for the selection badge within artwork.
     val selectionBadgeInset = 4.dp

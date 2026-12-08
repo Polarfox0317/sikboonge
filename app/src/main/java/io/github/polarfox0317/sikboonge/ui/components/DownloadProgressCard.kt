@@ -200,7 +200,7 @@ private fun DownloadProgressDetails(
             Text(
                 "준비 중",
                 style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.primary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
             Row(
@@ -211,7 +211,7 @@ private fun DownloadProgressDetails(
                     Text(
                         percent,
                         style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
                 formatted.details?.let { details ->

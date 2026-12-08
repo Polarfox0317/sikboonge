@@ -38,7 +38,7 @@ internal fun ProgressRow(
     label: String,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing)) {
         if (progress != null) {
             LinearWavyProgressIndicator(
                 progress = { progress.coerceIn(0f, 1f) },
@@ -47,7 +47,9 @@ internal fun ProgressRow(
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) { LoadingIndicator() }
         }
-        Text(label, style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (label.isNotBlank()) {
+            Text(label, style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }

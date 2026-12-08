@@ -7,6 +7,15 @@ import org.junit.Test
 
 class ReleaseLogicTest {
     @Test
+    fun version120aSortsBetweenItsBaseAndTheNextStableVersions() {
+        val versions = listOf("1.2.0", "1.2.0a", "1.2.0b", "1.2.1")
+        versions.zipWithNext().forEach { (older, newer) ->
+            assertTrue(compareVersions(older, newer)!! < 0)
+        }
+        assertEquals("1.2.0a", normalizedVersion("v1.2.0a"))
+    }
+
+    @Test
     fun compareVersionsUsesNumericSegmentsAndIgnoresBuildSuffixes() {
         assertEquals(0, compareVersions("v0.3.0", "0.3.0-debug"))
         assertTrue(compareVersions("0.3.10", "0.3.9")!! > 0)

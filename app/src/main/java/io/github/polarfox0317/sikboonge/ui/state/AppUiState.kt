@@ -8,6 +8,7 @@ import io.github.polarfox0317.sikboonge.LibraryDownload
 import io.github.polarfox0317.sikboonge.StreamingState
 import io.github.polarfox0317.sikboonge.PlaybackSource
 import io.github.polarfox0317.sikboonge.DownloadExecutionMode
+import io.github.polarfox0317.sikboonge.ui.settings.licenses.OpenSourceLicenses
 
 sealed interface Destination {
     data object Bot : Destination
@@ -21,7 +22,19 @@ sealed interface Destination {
 sealed interface SettingsPage {
     data object Root : SettingsPage
     data object Licenses : SettingsPage
-    data class LicenseDetail(val id: String) : SettingsPage
+    data class LicenseDetail(val id: String, val parentId: String? = null) : SettingsPage
+    data class LicenseDocument(val detail: LicenseDetail, val key: String) : SettingsPage
+}
+
+internal fun restoreLicensePage(id: String?, parentId: String?, documentKey: String?): SettingsPage {
+    val entry = id?.let(OpenSourceLicenses::find) ?: return SettingsPage.Licenses
+    val parent = parentId?.takeIf { OpenSourceLicenses.parentOf(entry.id)?.id == it }
+    val detail = SettingsPage.LicenseDetail(entry.id, parent)
+    return if (documentKey != null && entry.documents.any { it.key == documentKey }) {
+        SettingsPage.LicenseDocument(detail, documentKey)
+    } else {
+        detail
+    }
 }
 
 sealed interface PlaylistDialog {

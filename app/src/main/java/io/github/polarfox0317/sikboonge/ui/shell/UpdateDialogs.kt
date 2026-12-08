@@ -18,6 +18,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -64,7 +66,7 @@ internal fun UpdateAvailableDialog(
 internal fun UpdateCompletedDialog(changelog: AppChangelog, onDismiss: () -> Unit) {
     val isEnglish = LocalConfiguration.current.locales[0]?.language?.startsWith("en") == true
     val blocks = when {
-        changelog.versionCode in setOf(125L, 132L) ->
+        changelog.versionCode in setOf(125L, 132L, 163L, 164L) ->
             bundledChangelog(changelog.versionCode, if (isEnglish) "en" else "ko") ?: changelog.notes
         isEnglish && changelog.versionCode in setOf(109L, 110L) -> listOf(
             ReleaseNoteBlock.Item(stringResource(R.string.changelog_note_connected_search)),
@@ -149,7 +151,11 @@ private fun ReleaseNoteRows(content: ReleaseNotesContent) {
             Text(stringResource(R.string.update_notes_empty), style = MaterialTheme.typography.bodyMedium)
         } else content.blocks.forEach { block ->
             when (block) {
-                is ReleaseNoteBlock.Heading -> Text(block.text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                is ReleaseNoteBlock.Heading -> Text(
+                    block.text,
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleSmall,
+                )
                 is ReleaseNoteBlock.Paragraph -> Text(block.text, style = MaterialTheme.typography.bodyMedium)
                 is ReleaseNoteBlock.Item -> Row(
                     modifier = Modifier.fillMaxWidth().padding(start = AppDimens.itemSpacing * block.depth),

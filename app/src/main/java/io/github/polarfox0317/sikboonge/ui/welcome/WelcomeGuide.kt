@@ -360,7 +360,9 @@ internal fun WelcomeGuide(
                                 Text(
                                     text = step.headline(),
                                     modifier = Modifier.fillMaxWidth().then(introTextModifier),
-                                    style = MaterialTheme.typography.headlineLargeEmphasized,
+                                    style = if (step == WelcomeStep.Welcome) {
+                                        MaterialTheme.typography.headlineLargeEmphasized
+                                    } else MaterialTheme.typography.headlineMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     textAlign = TextAlign.Center,
                                 )
@@ -790,19 +792,19 @@ private fun FeatureList() {
 }
 
 private fun WelcomeStep.headline(): String = when (this) {
-    WelcomeStep.Welcome -> "싴붕이에 오신 걸 환영해요"
-    WelcomeStep.Features -> "이렇게 쓸 수 있어요"
-    WelcomeStep.Theme -> "화면 모드를 골라 주세요"
-    WelcomeStep.Notifications -> "알림을 허용해 주세요"
-    WelcomeStep.BotChoice -> "Telegram 봇을 연결할까요?"
-    WelcomeStep.BotCreate -> "BotFather에서 봇을 만들어 주세요"
-    WelcomeStep.BotApi -> "API 정보를 입력해 주세요"
-    WelcomeStep.BotPair -> "내 Telegram 계정을 연결해 주세요"
-    WelcomeStep.Done -> "준비가 끝났어요"
+    WelcomeStep.Welcome -> "영상에서 오디오 추출"
+    WelcomeStep.Features -> "변환과 재생"
+    WelcomeStep.Theme -> "화면 모드 선택"
+    WelcomeStep.Notifications -> "저장·변환 알림"
+    WelcomeStep.BotChoice -> "Telegram 봇 연결"
+    WelcomeStep.BotCreate -> "BotFather에서 봇 만들기"
+    WelcomeStep.BotApi -> "Telegram API 정보"
+    WelcomeStep.BotPair -> "내 Telegram 계정 연결"
+    WelcomeStep.Done -> "싴붕이 시작"
 }
 
 private fun WelcomeStep.body(): String? = when (this) {
-    WelcomeStep.Welcome -> "영상에서 오디오를 뽑아 저장하고 바로 들을 수 있어요. 몇 가지만 정하면 시작할 수 있어요."
+    WelcomeStep.Welcome -> "기기 영상의 오디오를 보관하고, 나중에 이어 들을 수 있어요."
     WelcomeStep.Features -> null
     WelcomeStep.Theme -> "언제든 설정에서 바꿀 수 있어요."
     WelcomeStep.Notifications -> "저장과 변환이 백그라운드에서 진행될 때 진행 상황과 완료를 알림으로 알려 드려요."

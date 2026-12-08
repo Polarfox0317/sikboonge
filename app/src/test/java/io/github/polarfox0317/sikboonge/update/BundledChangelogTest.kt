@@ -8,6 +8,43 @@ import org.junit.Test
 
 class BundledChangelogTest {
     @Test
+    fun build161ShowsTheApprovedPairOfLocalizedSecurityNotesOnce() {
+        assertEquals(
+            listOf("보안을 개선했어요."),
+            bundledChangelog(161L, "ko-KR")!!.filterIsInstance<ReleaseNoteBlock.Item>().map { it.text },
+        )
+        assertEquals(
+            listOf("Improved security."),
+            bundledChangelog(161L, "en-US")!!.filterIsInstance<ReleaseNoteBlock.Item>().map { it.text },
+        )
+        assertNotNull(pendingBundledChangelog(161L, 160L, isUpdatedInstall = true))
+        assertNull(pendingBundledChangelog(161L, 161L, isUpdatedInstall = true))
+    }
+
+    @Test
+    fun build164AddsOneLocalizedRichMessageCategoryToTheExistingNotes() {
+        val korean = requireNotNull(bundledChangelog(163L, "ko-KR"))
+        val english = requireNotNull(bundledChangelog(163L, "en-US"))
+        for ((language, previous, expected) in listOf(
+            Triple("ko-KR", korean, "Telegram 호환성" to "Rich Message 지원"),
+            Triple("en-US", english, "Telegram compatibility" to "Rich Message support"),
+        )) {
+            val current = requireNotNull(bundledChangelog(164L, language))
+            assertEquals(expected.first, (current[0] as ReleaseNoteBlock.Heading).text)
+            assertEquals(expected.second, (current[1] as ReleaseNoteBlock.Item).text)
+            assertEquals(previous, current.drop(2))
+        }
+        assertEquals(14, korean.filterIsInstance<ReleaseNoteBlock.Item>().size)
+        assertEquals(14, english.filterIsInstance<ReleaseNoteBlock.Item>().size)
+        assertEquals("보안을 개선했어요.", korean.filterIsInstance<ReleaseNoteBlock.Item>().last().text)
+        assertEquals("Improved security.", english.filterIsInstance<ReleaseNoteBlock.Item>().last().text)
+        assertNotNull(pendingBundledChangelog(163L, 162L, isUpdatedInstall = true))
+        assertNotNull(pendingBundledChangelog(164L, 163L, isUpdatedInstall = true))
+        assertNull(pendingBundledChangelog(163L, 163L, isUpdatedInstall = true))
+        assertNull(pendingBundledChangelog(164L, 0L, isUpdatedInstall = false))
+    }
+
+    @Test
     fun upgradedBuild125HasOfflineNotesUntilAcknowledged() {
         val pending = pendingBundledChangelog(125L, 111L, isUpdatedInstall = true)
         assertNotNull(pending)

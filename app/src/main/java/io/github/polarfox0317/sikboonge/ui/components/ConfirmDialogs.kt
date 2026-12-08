@@ -27,7 +27,10 @@ internal fun ConfirmDeleteDialog(
         onDismissRequest = onDismiss,
         modifier = modifier,
         title = { Text(if (bot) "봇 목록 항목을 삭제할까요?" else if (count == 1) "오디오를 삭제할까요?" else "선택한 오디오를 삭제할까요?") },
-        text = { Text(if (bot) "${count}개 봇 목록 항목을 삭제해요. Telegram 메시지는 유지돼요." else "${count}개 앱 내부 오디오 파일을 삭제해요. 다른 폴더에 저장한 사본은 유지돼요.") },
+        text = {
+            Text(if (bot) "봇 목록에서 ${count}개 항목을 지워요. Telegram 메시지는 유지돼요."
+                else "보관함에서 오디오 파일 ${count}개를 지워요. 다른 폴더에 저장한 사본은 유지돼요.")
+        },
         confirmButton = {
             TextButton(
                 onClick = onConfirm,

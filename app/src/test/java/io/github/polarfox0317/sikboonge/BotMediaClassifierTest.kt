@@ -7,6 +7,52 @@ import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class BotMediaClassifierTest {
+    private fun rich(vararg blocks: TdApi.PageBlock, full: Boolean = true) = TdApi.MessageRichMessage().apply {
+        message = TdApi.RichMessage().apply {
+            this.blocks = arrayOf(*blocks)
+            isFull = full
+        }
+    }
+
+    private fun videoBlock(id: Int) = TdApi.PageBlockVideo().apply {
+        video = TdApi.Video().apply { video = tdFile(id) }
+    }
+
+    @Test fun aMixedRichMessagePreservesTheOriginalVideoMetadata() {
+        val block = videoBlock(15)
+        requireNotNull(block.video).apply {
+            fileName = "recording.mkv"
+            mimeType = "video/x-matroska"
+            duration = 5464
+            video = tdFile(15, size = 1_223_600_215L, remoteId = "video-remote")
+            thumbnail = TdApi.Thumbnail().apply { file = tdFile(16, remoteId = "thumb-remote") }
+            minithumbnail = TdApi.Minithumbnail().apply { data = byteArrayOf(5, 6) }
+        }
+        val media = requireNotNull(BotMediaClassifier.classify(rich(TdApi.PageBlockParagraph(), TdApi.PageBlockPhoto(), block)))
+        assertEquals("recording.mkv", media.name)
+        assertEquals("video/x-matroska", media.mimeType)
+        assertEquals(5464, media.durationSeconds)
+        assertEquals(1_223_600_215L, BotMediaClassifier.listedFileSize(media.file))
+        assertEquals("video-remote", media.file.remote.id)
+        assertEquals("thumb-remote", media.thumbnailFile?.remote?.id)
+        assertEquals(listOf<Byte>(5, 6), media.minithumbnail.toList())
+    }
+
+    @Test fun nestedRichBlocksCountRepeatedReferencesToOneFileOnce() {
+        val item = TdApi.PageBlockListItem().apply { blocks = arrayOf(videoBlock(18), videoBlock(18)) }
+        val list = TdApi.PageBlockList().apply { items = arrayOf(item) }
+        val details = TdApi.PageBlockDetails().apply { blocks = arrayOf(list) }
+        val cover = TdApi.PageBlockCover().apply { cover = details }
+        assertEquals(18, BotMediaClassifier.classify(rich(cover, videoBlock(0)))?.file?.id)
+        item.blocks = arrayOf(videoBlock(18), videoBlock(19))
+        assertNull(BotMediaClassifier.classify(rich(cover)))
+    }
+
+    @Test fun partialAndVideolessRichMessagesAreIgnored() {
+        assertNull(BotMediaClassifier.classify(rich(videoBlock(18), full = false)))
+        assertNull(BotMediaClassifier.classify(rich(TdApi.PageBlockPhoto(), TdApi.PageBlockVideo(), videoBlock(0))))
+    }
+
     @Test fun typedVideoIsAcceptedEvenWithBlankNameAndUnexpectedMime() {
         val thumbnailBytes = byteArrayOf(1, 2, 3)
         val thumbnail = tdFile(id = 16, remoteId = "thumb-remote")

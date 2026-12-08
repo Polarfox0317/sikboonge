@@ -232,7 +232,7 @@ private fun MediaActionTooltip(label: String, content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun MediaMoreMenuButton(
+internal fun MediaMoreMenuButton(
     menuItems: List<MediaMenuItem>,
     modifier: Modifier = Modifier,
     moreMenu: (@Composable (dismiss: () -> Unit) -> Unit)? = null,

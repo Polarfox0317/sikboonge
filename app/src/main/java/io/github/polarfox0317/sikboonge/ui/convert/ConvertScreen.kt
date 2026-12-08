@@ -27,9 +27,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +38,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -59,12 +62,15 @@ internal fun ConvertScreen(
         if (reselectionToken != 0) scrollState.scrollTo(0)
     }
     val conversion = state.conversion
+    val extracting = ConversionPresentationPolicy.showLocalProgress(conversion)
+    val result = ConversionPresentationPolicy.localResult(conversion)
 
     FormColumn(modifier = modifier.padding(contentPadding), scrollState = scrollState) {
-        Column(verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing)) {
-            FilledTonalButton(
+        Column(verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing)) {
+            Button(
                 onClick = actions::onPickVideo,
                 enabled = !conversion.running,
+                colors = if (state.videoSelected) ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors(),
                 shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight),
                 contentPadding = ButtonDefaults.contentPaddingFor(
                     ButtonDefaults.MediumContainerHeight,
@@ -111,36 +117,22 @@ internal fun ConvertScreen(
                     clickable = false,
                     showActions = false,
                 )
+                if (!extracting && result == null) {
+                    Text(
+                        "저장 형식 · ${state.saveFormat.title}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
-
-
-            Button(
-                onClick = actions::onExtractVideo,
-                enabled = state.videoSelected && !conversion.running,
-                shapes = ButtonDefaults.shapesFor(ButtonDefaults.LargeContainerHeight),
-                contentPadding = ButtonDefaults.contentPaddingFor(
-                    ButtonDefaults.LargeContainerHeight,
-                    hasStartIcon = true,
-                ),
-                modifier = Modifier.fillMaxWidth()
-                    .heightIn(min = ButtonDefaults.LargeContainerHeight)
-                    .testTag("extractVideoAction"),
-            ) {
-                Icon(painterResource(R.drawable.ic_media_audio), contentDescription = null)
-                Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-                Text(
-                    if (ConversionPresentationPolicy.showLocalProgress(conversion)) "추출 중…" else "오디오 추출",
-                    style = ButtonDefaults.textStyleFor(ButtonDefaults.LargeContainerHeight),
-                )
-            }
-
-            if (ConversionPresentationPolicy.showLocalProgress(conversion)) ConversionProgress(state, conversion, actions)
-
-            ConversionPresentationPolicy.localResult(conversion)?.let { result ->
+        }
+        when {
+            extracting -> ConversionProgress(state, conversion, actions)
+            result != null -> {
                 SectionCard(
                     title = {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+                            horizontalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
@@ -153,27 +145,20 @@ internal fun ConvertScreen(
                         }
                     },
                     body = {
-                        MediaCard(
-                            title = result.name,
-                            meta = "%.1f MB · %s".format(
-                                result.bytes / 1048576.0,
-                                java.text.DateFormat.getDateTimeInstance(
-                                    java.text.DateFormat.SHORT,
-                                    java.text.DateFormat.SHORT,
-                                ).format(java.util.Date(result.date)),
-                            ),
-                            selected = false,
-                            selectionMode = false,
-                            playing = false,
-                            onClick = {},
-                            onLongClick = {},
-                            thumbnail = { PlayerArtwork(result.artworkPath, "", it) },
-                            actions = {},
-                            modifier = Modifier.fillMaxWidth(),
-                            clickable = false,
-                            showActions = false,
-                        )
-                        FilledTonalButton(
+                        ListItem(
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            leadingContent = {
+                                PlayerArtwork(result.artworkPath, "",
+                                    Modifier.size(56.dp).clip(MaterialTheme.shapes.medium))
+                            },
+                            supportingContent = {
+                                Text(
+                                    videoMetadata(result.bytes, null).orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                )
+                            },
+                        ) { Text(result.name) }
+                        Button(
                             onClick = { actions.onTopLevelSelected(Destination.Library) },
                             shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight),
                             contentPadding = ButtonDefaults.contentPaddingFor(
@@ -194,8 +179,28 @@ internal fun ConvertScreen(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (state.videoSelected) ExtractVideoButton(actions, enabled = !conversion.running, repeated = true)
             }
+            state.videoSelected -> ExtractVideoButton(actions, enabled = !conversion.running)
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ExtractVideoButton(actions: AppActions, enabled: Boolean, repeated: Boolean = false) {
+    val height = if (repeated) ButtonDefaults.MediumContainerHeight else ButtonDefaults.LargeContainerHeight
+    Button(
+        onClick = actions::onExtractVideo,
+        enabled = enabled,
+        colors = if (repeated) ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors(),
+        shapes = ButtonDefaults.shapesFor(height),
+        contentPadding = ButtonDefaults.contentPaddingFor(height, hasStartIcon = true),
+        modifier = Modifier.fillMaxWidth().heightIn(min = height).testTag("extractVideoAction"),
+    ) {
+        Icon(painterResource(R.drawable.ic_media_audio), contentDescription = null)
+        Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+        Text(if (repeated) "다시 추출" else "오디오 추출", style = ButtonDefaults.textStyleFor(height))
     }
 }
 
@@ -207,7 +212,7 @@ private fun ConversionProgress(
 ) {
     Column(
         modifier = Modifier.fillMaxWidth().testTag("conversionProgress"),
-        verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+        verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing),
     ) {
         Text(conversion.stage, style = MaterialTheme.typography.bodyMedium)
         ProgressRow(
@@ -217,7 +222,7 @@ private fun ConversionProgress(
         )
         Text(
             conversionProgressText(conversion) ?: PROGRESS_CHECKING_TEXT,
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.testTag("conversionTransferDetails"),
         )

@@ -16,7 +16,10 @@ A corresponding-source bundle has been assembled for this release at `artifacts/
 
 ## Correspondence status for this release
 
-The 8.1.9 corresponding-source ZIP is a **local companion artifact for this build**. It has **not** been published to a public download URL; public publication requires a separate release step by the release owner before any public binary release containing this AAR. Until that link exists, this document deliberately states no public download URL for the 8.1.9 bundle, and the previously published 8.1.7 bundle link must not be presented as corresponding source for 8.1.9.
+The FFmpegKit Audio 8.1.9 corresponding-source bundle is available at
+[the v1.1.4 release asset](https://github.com/Polarfox0317/sikboonge/releases/download/v1.1.4/ffmpeg-kit-audio-8.1.9-corresponding-source.zip).
+SHA-256: `f563039dba6cf952c0b4de9bae0d19550f78404c6d060b76fc796e8706cbdde0`.
+The GitHub release asset metadata matched this digest and the local archive on 2026-12-03.
 
 - Upstream source identity is immutable and public: release tag `v8.1.9-lts-android`, commit `469e560b89a9ba4cab357d2c306c676b0c611745`, FFmpeg component commit `1041abdc962f4cc4f394aa8de9dc5236c0c3b9e7` (tag `n8.1.3`; GitHub reports the tag as verified against its own keyring, but no local `gpg --verify` was run here).
 - Companion ZIP location: `artifacts/third-party-source/ffmpeg-kit-audio-8.1.9-corresponding-source.zip`.

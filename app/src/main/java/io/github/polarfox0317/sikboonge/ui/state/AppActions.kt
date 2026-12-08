@@ -39,7 +39,8 @@ interface AppActions {
     fun onLayoutChanged(destination: Destination, layout: ListLayout)
     fun onOpenSettings()
     fun onOpenLicenses() = Unit
-    fun onOpenLicense(id: String) = Unit
+    fun onOpenLicense(id: String, parentId: String? = null) = Unit
+    fun onOpenLicenseDocument(key: String) = Unit
     /** Opens the reconnect form within the Bot tab while preserving its cached inbox. */
     fun onOpenBotSetup()
     fun onCloseBotSetup()
@@ -88,7 +89,9 @@ interface AppActions {
     fun onToggleQueueEditing() = Unit
     fun onToggleQueueSelection(key: String) = Unit
     fun onDeleteQueueSelection() = Unit
+    fun onRemoveQueueEntry(entryId: String) = Unit
     fun onMoveQueueItem(from: Int, to: Int) = Unit
+    fun playerBotVideo(entry: QueueItemUi): BotVideo? = null
     /** Updates the player expansion preference without changing playback. */
     fun setPlayerExpanded(expanded: Boolean)
     /** Replaces StreamPlaybackCard.onSeek. */

@@ -100,9 +100,9 @@ internal class BotPrivateStore(
         catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
         return catalog.isDeleted(scopeId, chatId, messageId)
     }
-    fun upsertCatalogVideo(scopeId: String, video: BotVideo, allowLegacyImport: Boolean = true) {
+    fun upsertCatalogVideo(scopeId: String, video: BotVideo, allowLegacyImport: Boolean = true): Boolean {
         catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)
-        catalog.upsert(scopeId, video)
+        return catalog.upsert(scopeId, video)
     }
     fun upsertCatalogVideos(scopeId: String, videos: List<BotVideo>, allowLegacyImport: Boolean = true) {
         catalog.ensureLegacyMigrated(scopeId, this, allowLegacyImport)

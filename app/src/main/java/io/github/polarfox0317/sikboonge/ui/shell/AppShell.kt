@@ -49,6 +49,7 @@ import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.WideNavigationRail
 import androidx.compose.material3.WideNavigationRailItem
@@ -118,6 +119,7 @@ import io.github.polarfox0317.sikboonge.ui.settings.SettingsScreen
 import io.github.polarfox0317.sikboonge.ui.settings.licenses.OpenSourceLicenses
 import io.github.polarfox0317.sikboonge.ui.settings.licenses.OpenSourceLicenseListScreen
 import io.github.polarfox0317.sikboonge.ui.settings.licenses.OpenSourceLicenseDetailScreen
+import io.github.polarfox0317.sikboonge.ui.settings.licenses.OpenSourceLicenseDocumentScreen
 import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
 import io.github.polarfox0317.sikboonge.ui.theme.rememberWindowTier
@@ -148,6 +150,10 @@ internal fun AppShell(
     val actions = actionsOverride ?: controller.actions
     val tier = rememberWindowTier()
     var menuExpanded by remember { mutableStateOf(false) }
+    var licenseSearchVisible by rememberSaveable { mutableStateOf(false) }
+    var requestLicenseSearchFocus by remember { mutableStateOf(false) }
+    val licenseFlow = state.destination == Destination.Settings && state.settingsPage != SettingsPage.Root
+    val licenseList = licenseFlow && state.settingsPage == SettingsPage.Licenses
     var convertReselection by rememberSaveable { mutableIntStateOf(0) }
     var libraryReselection by rememberSaveable { mutableIntStateOf(0) }
     var botReselection by rememberSaveable { mutableIntStateOf(0) }
@@ -162,6 +168,7 @@ internal fun AppShell(
     val settingsAppBar = rememberTopAppBarState()
     val licensesAppBar = rememberTopAppBarState()
     val licenseDetailAppBar = rememberTopAppBarState()
+    val licenseDocumentAppBar = rememberTopAppBarState()
     val appBarState = when (state.destination) {
         Destination.Convert -> convertAppBar
         Destination.Library -> libraryAppBar
@@ -171,6 +178,7 @@ internal fun AppShell(
             SettingsPage.Root -> settingsAppBar
             SettingsPage.Licenses -> licensesAppBar
             is SettingsPage.LicenseDetail -> licenseDetailAppBar
+            is SettingsPage.LicenseDocument -> licenseDocumentAppBar
         }
     }
     val expandableHeaderKey = when (state.destination) {
@@ -205,7 +213,8 @@ internal fun AppShell(
             "playlists" -> playlistsHeaderInitialized = true
         }
     }
-    val baseScrollBehavior = if (state.destination == Destination.Playlists && state.selectedPlaylistId != null) {
+    val compactLicenseBar = licenseFlow && (!licenseList || licenseSearchVisible)
+    val baseScrollBehavior = if (compactLicenseBar || (state.destination == Destination.Playlists && state.selectedPlaylistId != null)) {
         TopAppBarDefaults.pinnedScrollBehavior(state = appBarState)
     } else {
         TopAppBarDefaults.exitUntilCollapsedScrollBehavior(
@@ -254,6 +263,12 @@ internal fun AppShell(
     val imeVisible = WindowInsets.isImeVisible
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val closeLicenseSearch = {
+        keyboard?.hide()
+        focusManager.clearFocus()
+        requestLicenseSearchFocus = false
+        licenseSearchVisible = false
+    }
     val backState = rememberNavigationEventState(currentInfo = NavigationEventInfo.None)
     val selectDestination: (Destination) -> Unit = { destination ->
         menuExpanded = false
@@ -277,7 +292,7 @@ internal fun AppShell(
     var scaffoldPadding by remember { mutableStateOf<PaddingValues>(PaddingValues(0.dp)) }
 
     Row(modifier.fillMaxSize()) {
-        if (tier != WindowTier.Compact) {
+        if (tier != WindowTier.Compact && !licenseFlow) {
             WideNavigationRail(
                 state = railState,
                 header = if (tier == WindowTier.Expanded) {
@@ -325,10 +340,16 @@ internal fun AppShell(
                         onMenuExpandedChange = { menuExpanded = it },
                         menuGroups = groups,
                         playlistDetailChrome = playlistDetailChrome,
+                        licenseSearchVisible = licenseSearchVisible,
+                        onOpenLicenseSearch = {
+                            licenseSearchVisible = true
+                            requestLicenseSearchFocus = true
+                        },
+                        onCloseLicenseSearch = closeLicenseSearch,
                     )
                 },
                 bottomBar = {
-                    if (tier == WindowTier.Compact) {
+                    if (tier == WindowTier.Compact && !licenseFlow) {
                         ShortNavigationBar(modifier = Modifier.testTag("mainNavigationBar")) {
                             ShellDestinations.forEach { destination ->
                                 ShortNavigationBarItem(
@@ -386,8 +407,7 @@ internal fun AppShell(
                                 when (destination) {
                                     Destination.Convert -> ConvertScreen(
                                         state, actions,
-                                        modifier = Modifier.fillMaxSize().testTag("convertContent")
-                                            .semantics { stateDescription = if (imeVisible) "IME visible" else "IME hidden" },
+                                        modifier = Modifier.fillMaxSize().testTag("convertContent"),
                                         contentPadding = screenPadding,
                                         reselectionToken = deliveredReselection,
                                     )
@@ -437,16 +457,31 @@ internal fun AppShell(
                                                             state, actions, tier, modifier = Modifier.fillMaxSize(), contentPadding = screenPadding,
                                                         )
                                                         SettingsPage.Licenses -> OpenSourceLicenseListScreen(
-                                                            onOpenLicense = actions::onOpenLicense,
+                                                            searchVisible = licenseSearchVisible,
+                                                            requestSearchFocus = requestLicenseSearchFocus,
+                                                            onSearchFocusHandled = { requestLicenseSearchFocus = false },
+                                                            onOpenLicense = { id ->
+                                                                keyboard?.hide()
+                                                                focusManager.clearFocus()
+                                                                actions.onOpenLicense(id)
+                                                            },
                                                             modifier = Modifier.fillMaxSize(), contentPadding = screenPadding,
                                                         )
                                                         is SettingsPage.LicenseDetail -> {
                                                             val entry = OpenSourceLicenses.find(page.id)
                                                             if (entry != null) OpenSourceLicenseDetailScreen(
-                                                                entry = entry, onFeedback = controller::onHostFeedback,
+                                                                entry = entry,
+                                                                onOpenDocument = actions::onOpenLicenseDocument,
+                                                                onOpenComponent = { id -> actions.onOpenLicense(id, entry.id) },
+                                                                onFeedback = controller::onHostFeedback,
                                                                 modifier = Modifier.fillMaxSize(), contentPadding = screenPadding,
-                                                            ) else OpenSourceLicenseListScreen(
-                                                                onOpenLicense = actions::onOpenLicense,
+                                                            )
+                                                        }
+                                                        is SettingsPage.LicenseDocument -> {
+                                                            val entry = OpenSourceLicenses.find(page.detail.id)
+                                                            val document = entry?.documents?.firstOrNull { it.key == page.key }
+                                                            if (entry != null && document != null) OpenSourceLicenseDocumentScreen(
+                                                                entry = entry, document = document,
                                                                 modifier = Modifier.fillMaxSize(), contentPadding = screenPadding,
                                                             )
                                                         }
@@ -527,6 +562,7 @@ internal fun AppShell(
             when {
                 state.resumePrompt != null -> actions.onDismissResumePrompt()
                 imeVisible -> { keyboard?.hide(); focusManager.clearFocus() }
+                licenseList && licenseSearchVisible -> closeLicenseSearch()
                 menuExpanded -> menuExpanded = false
                 state.selectionMode -> actions.onClearSelection()
                 state.playlistReordering -> actions.onTogglePlaylistReordering()
@@ -562,8 +598,54 @@ private fun ShellTopBar(
     onMenuExpandedChange: (Boolean) -> Unit,
     menuGroups: List<ShellMenuGroup>,
     playlistDetailChrome: PlaylistDetailChrome,
+    licenseSearchVisible: Boolean,
+    onOpenLicenseSearch: () -> Unit,
+    onCloseLicenseSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val page = state.settingsPage
+    if (state.destination == Destination.Settings && page != SettingsPage.Root) {
+        val isList = page == SettingsPage.Licenses
+        val title = when (page) {
+            SettingsPage.Root, SettingsPage.Licenses -> "오픈소스 라이선스"
+            is SettingsPage.LicenseDetail -> OpenSourceLicenses.find(page.id)?.name ?: "오픈소스 라이선스"
+            is SettingsPage.LicenseDocument -> OpenSourceLicenses.find(page.detail.id)?.documents
+                ?.firstOrNull { it.key == page.key }?.title ?: "라이선스 원문"
+        }
+        val navigationIcon: @Composable () -> Unit = {
+            ShellTooltip("이전 화면으로") {
+                IconButton(
+                    onClick = {
+                        if (isList && licenseSearchVisible) onCloseLicenseSearch() else actions.onBack()
+                    },
+                    modifier = Modifier.testTag("settingsTopBack"),
+                ) { Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "이전 화면으로") }
+            }
+        }
+        if (isList && !licenseSearchVisible) {
+            LargeFlexibleTopAppBar(
+                title = { Text(title) },
+                modifier = modifier,
+                navigationIcon = navigationIcon,
+                actions = {
+                    ShellTooltip("라이브러리 검색") {
+                        IconButton(onClick = onOpenLicenseSearch, modifier = Modifier.testTag("openLicenseSearch")) {
+                            Icon(painterResource(R.drawable.ic_search), contentDescription = "라이브러리 검색")
+                        }
+                    }
+                },
+                scrollBehavior = scrollBehavior,
+            )
+        } else {
+            TopAppBar(
+                title = { Text(title, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                modifier = modifier,
+                navigationIcon = navigationIcon,
+                scrollBehavior = scrollBehavior,
+            )
+        }
+        return
+    }
     val detailChrome = state.selectedPlaylistId?.takeIf { it == playlistDetailChrome.playlistId }?.let { playlistDetailChrome }
     val detailTitleVisible = detailChrome?.titleVisible ?: true
     val expandableHeaderKey = when (state.destination) {
@@ -607,7 +689,7 @@ private fun ShellTopBar(
         state.destination == Destination.Library && !state.selectionMode ->
             { { LibrarySubtitle(state.history.size) } }
         state.destination == Destination.Playlists && !state.selectionMode && state.selectedPlaylistId == null ->
-            { { Text("나만의 재생 순서", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) } }
+            { { Text("재생목록 ${state.playlists.size}개", color = MaterialTheme.colorScheme.onSurfaceVariant) } }
         else -> null
     }
     ShellFlexibleTopAppBar(
@@ -618,11 +700,7 @@ private fun ShellTopBar(
                 state.selectionMode -> "${state.selectedCount()}개 선택"
                 state.destination == Destination.Playlists && state.selectedPlaylistId != null ->
                     if (detailTitleVisible) "" else state.playlists.firstOrNull { it.id == state.selectedPlaylistId }?.name.orEmpty()
-                state.destination == Destination.Settings -> when (val page = state.settingsPage) {
-                    SettingsPage.Root -> "설정"
-                    SettingsPage.Licenses -> "오픈소스 라이선스"
-                    is SettingsPage.LicenseDetail -> OpenSourceLicenses.find(page.id)?.name ?: "오픈소스 라이선스"
-                }
+                state.destination == Destination.Settings -> "설정"
                 state.destination == Destination.Library -> "보관함"
                 state.destination == Destination.Playlists -> "재생목록"
                 state.destination == Destination.Bot -> "봇"
@@ -735,19 +813,12 @@ private fun ConvertSubtitle() {
 
 @Composable
 private fun LibrarySubtitle(count: Int) {
-    Column(verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing / 2)) {
-        Text(
-            "저장한 오디오 · ${count}개",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.testTag("librarySubtitle"),
-        )
-        Text(
-            "저장한 오디오를 듣고 관리해요.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+    Text(
+        "저장한 오디오 ${count}개",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.testTag("librarySubtitle"),
+    )
 }
 
 /** Public expanded slots keep the inbox description out of the collapsed app-bar row. */
@@ -978,12 +1049,14 @@ private fun SettingsPage.saveableKey(): String = when (this) {
     SettingsPage.Root -> "settings-root"
     SettingsPage.Licenses -> "settings-licenses"
     is SettingsPage.LicenseDetail -> "settings-license-$id"
+    is SettingsPage.LicenseDocument -> "settings-document-${detail.id}-$key"
 }
 
 private fun SettingsPage.depth(): Int = when (this) {
     SettingsPage.Root -> 0
     SettingsPage.Licenses -> 1
-    is SettingsPage.LicenseDetail -> 2
+    is SettingsPage.LicenseDetail -> if (parentId == null) 2 else 3
+    is SettingsPage.LicenseDocument -> detail.depth() + 1
 }
 
 private fun Destination.key(): String = when (this) {

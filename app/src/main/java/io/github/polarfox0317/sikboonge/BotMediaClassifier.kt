@@ -16,9 +16,8 @@ internal object BotMediaClassifier {
     private val videoExtensions = setOf("mp4", "mov", "m4v", "mkv", "webm", "avi", "3gp", "mpeg", "mpg")
 
     fun classify(content: TdApi.MessageContent): BotMedia? = when (content) {
-        is TdApi.MessageVideo -> content.video?.let { video ->
-            video.video?.let { BotMedia(it, video.fileName.nonBlankOr("Telegram 영상"), video.duration.coerceAtLeast(0), playbackMimeType(video.mimeType, video.fileName), video.thumbnail?.file, video.minithumbnail?.data ?: byteArrayOf()) }
-        }
+        is TdApi.MessageVideo -> content.video?.toBotMedia()
+        is TdApi.MessageRichMessage -> content.message?.let(::singleRichVideo)?.toBotMedia()
         is TdApi.MessageVideoNote -> content.videoNote?.let { note ->
             note.video?.let { BotMedia(it, "Telegram 원형 영상", note.duration.coerceAtLeast(0), "video/mp4", note.thumbnail?.file, note.minithumbnail?.data ?: byteArrayOf()) }
         }
@@ -35,6 +34,41 @@ internal object BotMediaClassifier {
         else -> null
     }
 
+    private fun TdApi.Video.toBotMedia(): BotMedia? = video?.let { file ->
+        BotMedia(file, fileName.nonBlankOr("Telegram 영상"), duration.coerceAtLeast(0),
+            playbackMimeType(mimeType, fileName), thumbnail?.file, minithumbnail?.data ?: byteArrayOf())
+    }
+
+    private fun singleRichVideo(message: TdApi.RichMessage): TdApi.Video? {
+        if (!message.isFull) return null
+        val pending = ArrayDeque<TdApi.PageBlock>()
+        fun enqueue(blocks: Array<TdApi.PageBlock>?) {
+            blocks?.filterNotNullTo(pending)
+        }
+        enqueue(message.blocks)
+        var selected: TdApi.Video? = null
+        while (pending.isNotEmpty()) {
+            when (val block = pending.removeFirst()) {
+                is TdApi.PageBlockVideo -> {
+                    val candidate = block.video ?: continue
+                    val file = candidate.video ?: continue
+                    if (file.id <= 0) continue
+                    if (selected == null) selected = candidate
+                    else if (selected.video.id != file.id) return null
+                }
+                is TdApi.PageBlockCover -> block.cover?.let(pending::addLast)
+                is TdApi.PageBlockList -> block.items?.forEach { enqueue(it?.blocks) }
+                is TdApi.PageBlockBlockQuote -> enqueue(block.blocks)
+                is TdApi.PageBlockExpandableBlockQuote -> enqueue(block.blocks)
+                is TdApi.PageBlockEmbeddedPost -> enqueue(block.blocks)
+                is TdApi.PageBlockCollage -> enqueue(block.blocks)
+                is TdApi.PageBlockSlideshow -> enqueue(block.blocks)
+                is TdApi.PageBlockDetails -> enqueue(block.blocks)
+            }
+        }
+        return selected
+    }
+
     /** Only show a rejection hint for file-like media that this inbox intentionally examines. */
     fun rejectionReason(content: TdApi.MessageContent): String? = when (content) {
         is TdApi.MessageVideo -> "영상 메시지의 파일을 확인하지 못했어요. 다시 전달해 주세요."
@@ -45,6 +79,7 @@ internal object BotMediaClassifier {
     }
 
     fun contentKind(content: TdApi.MessageContent?): String = when (content) {
+        is TdApi.MessageRichMessage -> "리치 메시지"
         is TdApi.MessageVideo -> "영상 메시지"
         is TdApi.MessageVideoNote -> "원형 영상 메시지"
         is TdApi.MessageAnimation -> "애니메이션 메시지"

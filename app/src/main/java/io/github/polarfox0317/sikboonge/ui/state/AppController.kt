@@ -614,9 +614,17 @@ class AppController(
             SettingsPage.Root -> "root"
             SettingsPage.Licenses -> "licenses"
             is SettingsPage.LicenseDetail -> "license_detail"
+            is SettingsPage.LicenseDocument -> "license_document"
         })
         putString("selectedPlaylistId", input.selectedPlaylistId)
-        putString("settingsLicenseId", (input.settingsPage as? SettingsPage.LicenseDetail)?.id)
+        val licenseDetail = when (val page = input.settingsPage) {
+            is SettingsPage.LicenseDetail -> page
+            is SettingsPage.LicenseDocument -> page.detail
+            else -> null
+        }
+        putString("settingsLicenseId", licenseDetail?.id)
+        putString("settingsLicenseParentId", licenseDetail?.parentId)
+        putString("settingsLicenseDocumentKey", (input.settingsPage as? SettingsPage.LicenseDocument)?.key)
         putBoolean("botSetupRequested", input.botSetupRequested)
         putBoolean("playerExpanded", input.playerExpanded)
         putBoolean("emptyPlayerVisible", input.emptyPlayerVisible)
@@ -759,9 +767,13 @@ class AppController(
             },
             settingsPage = when (saved.getString("settingsPage")) {
                 "licenses" -> SettingsPage.Licenses
-                "license_detail" -> saved.getString("settingsLicenseId")
-                    ?.takeIf { OpenSourceLicenses.find(it) != null }
-                    ?.let { SettingsPage.LicenseDetail(it) } ?: SettingsPage.Licenses
+                "license_detail", "license_document" -> restoreLicensePage(
+                    saved.getString("settingsLicenseId"),
+                    saved.getString("settingsLicenseParentId"),
+                    saved.getString("settingsLicenseDocumentKey").takeIf {
+                        saved.getString("settingsPage") == "license_document"
+                    },
+                )
                 else -> SettingsPage.Root
             },
             botSetupRequested = saved.getBoolean("botSetupRequested") && !botState.value.connected,
@@ -1658,13 +1670,26 @@ class AppController(
         interaction.update { it.copy(settingsPage = SettingsPage.Licenses) }
     }
 
-    override fun onOpenLicense(id: String) {
-        if (interaction.value.destination != Destination.Settings) return
+    override fun onOpenLicense(id: String, parentId: String?) {
+        val current = interaction.value
+        if (current.destination != Destination.Settings) return
         if (OpenSourceLicenses.find(id) == null) {
             notice("라이선스 항목을 찾지 못했어요. 목록에서 다시 선택해 주세요.", true)
             return
         }
-        interaction.update { it.copy(settingsPage = SettingsPage.LicenseDetail(id)) }
+        val parent = parentId?.takeIf {
+            (current.settingsPage as? SettingsPage.LicenseDetail)?.id == it &&
+                OpenSourceLicenses.parentOf(id)?.id == it
+        }
+        interaction.update { it.copy(settingsPage = SettingsPage.LicenseDetail(id, parent)) }
+    }
+
+    override fun onOpenLicenseDocument(key: String) {
+        val current = interaction.value
+        if (current.destination != Destination.Settings) return
+        val detail = current.settingsPage as? SettingsPage.LicenseDetail ?: return
+        if (OpenSourceLicenses.find(detail.id)?.documents.orEmpty().none { it.key == key }) return
+        interaction.update { it.copy(settingsPage = SettingsPage.LicenseDocument(detail, key)) }
     }
 
     override fun onOpenBotSetup() {
@@ -1687,7 +1712,9 @@ class AppController(
         interaction.value.destination == Destination.Bot && interaction.value.botSetupRequested -> { onCloseBotSetup(); true }
         interaction.value.destination == Destination.Settings -> {
             interaction.update { input -> when (input.settingsPage) {
-                is SettingsPage.LicenseDetail -> input.copy(settingsPage = SettingsPage.Licenses)
+                is SettingsPage.LicenseDocument -> input.copy(settingsPage = input.settingsPage.detail)
+                is SettingsPage.LicenseDetail -> input.copy(settingsPage =
+                    input.settingsPage.parentId?.let { SettingsPage.LicenseDetail(it) } ?: SettingsPage.Licenses)
                 SettingsPage.Licenses -> input.copy(settingsPage = SettingsPage.Root)
                 SettingsPage.Root -> input.copy(destination = input.settingsOrigin)
             } }; true
@@ -2312,6 +2339,9 @@ class AppController(
         removeQueueItems(interaction.value.queueSelectedKeys)
         interaction.update { it.copy(queueSelectedKeys = emptySet()) }
     }
+    override fun onRemoveQueueEntry(entryId: String) {
+        if (interaction.value.queue.any { it.entryId == entryId }) removeQueueItems(setOf(entryId))
+    }
     override fun onMoveQueueItem(from: Int, to: Int) {
         interaction.update { input ->
             val moved = moveQueueEntry(input.queue, input.queueIndex, input.queueResumeIndex, from, to)
@@ -2654,6 +2684,11 @@ class AppController(
             else it.fileId == item.botFileId
         } ?: catalogPlaybackRows[catalogRowKey(item.botScopeId, item.botChatId, item.botMessageId)]
     }
+
+    override fun playerBotVideo(entry: QueueItemUi): BotVideo? =
+        botVideoFor(entry)?.let { video ->
+            interaction.value.botVideoTagsOverrides[video.messageId]?.let { video.copy(tags = it) } ?: video
+        }
 
     private fun libraryResultFor(path: String?): AudioResult? = path?.let { wanted ->
         (libraryHistory.value + listOfNotNull(libraryState.value.result))

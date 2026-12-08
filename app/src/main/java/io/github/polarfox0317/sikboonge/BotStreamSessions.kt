@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import java.io.IOException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -97,6 +98,11 @@ internal object BotStreamSessions {
     private const val REOPEN_GRACE_MS = 30_000L
     private const val MAX_SESSION_LIFETIME_MS = 5L * 60L * 60L * 1000L
 
+    // A player may open overlapping probe, playback and reopen handles. Four sessions can
+    // each use the full allowance before the process-wide descriptor/thread ceiling is hit.
+    private const val READERS_PER_SESSION = 8
+    private val globalReaders = Semaphore(32)
+
     internal class Session(
         val context: Context,
         title: String,
@@ -108,8 +114,8 @@ internal object BotStreamSessions {
         val uri: Uri = Uri.Builder().scheme("content").authority("${context.packageName}.botstream").appendPath(token).build()
         private val lock = Any()
         private val deadline = SystemClock.elapsedRealtime() + MAX_SESSION_LIFETIME_MS
-        private val readers = linkedSetOf<ReadLease>()
-        private val relays = linkedSetOf<ExternalAudioPipeRelay>()
+        private val readers = mutableMapOf<ReadLease, ExternalAudioPipeRelay?>()
+        internal val activeReaderCount: Int get() = synchronized(lock) { readers.size }
         private var closed = false
         private val expiry = Runnable { expire(this) }
         private val job = ExternalAudioJob(context, input, sourceBridge, token, title, ::jobStateChanged)
@@ -125,36 +131,41 @@ internal object BotStreamSessions {
         fun mime(): String = job.currentMime
         fun displayName(): String = job.currentDisplayName
 
-        fun openPipe(): ParcelFileDescriptor {
+        fun openPipe(createPipe: () -> Array<ParcelFileDescriptor> = { ParcelFileDescriptor.createReliablePipe() }): ParcelFileDescriptor {
             val reader = openReader()
             var descriptors: Array<ParcelFileDescriptor>? = null
-            var relay: ExternalAudioPipeRelay? = null
             try {
-                descriptors = ParcelFileDescriptor.createReliablePipe()
-                relay = ExternalAudioPipeRelay(reader, descriptors[0], descriptors[1])
+                val pipe = createPipe()
+                descriptors = pipe
+                val relay = ExternalAudioPipeRelay(reader, pipe[1])
                 synchronized(lock) {
                     if (closed || SystemClock.elapsedRealtime() >= deadline) throw IOException("External audio URI expired")
-                    relays += relay
+                    relay.start()
+                    readers[reader] = relay
                 }
-                relay.start()
-                return descriptors[0]
-            } catch (error: Exception) {
-                if (relay != null) runCatching { relay.close() }
-                else {
-                    descriptors?.forEach { runCatching { it.close() } }
-                    reader.close()
-                }
+                // The caller owns the read end. A fast writer may already have finished.
+                return pipe[0]
+            } catch (error: Throwable) {
+                descriptors?.forEach { runCatching { it.close() } }
+                reader.close()
                 throw error
             }
         }
 
-        fun openReader(): ReadLease {
-            synchronized(lock) {
-                if (closed || SystemClock.elapsedRealtime() >= deadline) throw IOException("External audio URI expired")
-                val reader = ReadLease(this, job)
-                readers += reader
+        private fun openReader(): ReadLease = synchronized(lock) {
+            if (closed || SystemClock.elapsedRealtime() >= deadline) throw IOException("External audio URI expired")
+            val reader = ReadLease(this, job)
+            if (readers.size >= READERS_PER_SESSION || !globalReaders.tryAcquire()) {
+                throw IOException("External audio reader limit reached")
+            }
+            try {
+                readers[reader] = null
                 scheduleLocked(deadline - SystemClock.elapsedRealtime())
-                return reader
+                reader
+            } catch (error: Throwable) {
+                readers.remove(reader)
+                globalReaders.release()
+                throw error
             }
         }
 
@@ -163,6 +174,7 @@ internal object BotStreamSessions {
         internal fun readerClosed(reader: ReadLease) {
             synchronized(lock) {
                 readers.remove(reader)
+                globalReaders.release()
                 scheduleWhenIdleLocked()
             }
         }
@@ -174,19 +186,16 @@ internal object BotStreamSessions {
         }
 
         fun close() {
-            val openReaders: List<ReadLease>
             val openRelays: List<ExternalAudioPipeRelay>
             synchronized(lock) {
                 if (closed) return
                 closed = true
                 handler.removeCallbacks(expiry)
-                openReaders = readers.toList()
-                openRelays = relays.toList()
-                readers.clear()
-                relays.clear()
+                // Pending allocations unwind in openPipe; running pumps release their
+                // reservation in finally, after their writer has stopped using resources.
+                openRelays = readers.values.filterNotNull()
             }
             openRelays.forEach { relay -> runCatching { relay.close() } }
-            openReaders.forEach { reader -> runCatching { reader.close() } }
             runCatching { job.close() }
             runCatching { sourceBridge.close() }
         }

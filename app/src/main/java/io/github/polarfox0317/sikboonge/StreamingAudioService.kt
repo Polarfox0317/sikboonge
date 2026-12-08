@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.FlagSet
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.CommandButton
+import androidx.media3.session.SessionCommands
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.core.content.FileProvider
@@ -709,6 +711,7 @@ class StreamingAudioService : MediaSessionService() {
             session: MediaSession,
             controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
+            if (!controller.canControlPlayback()) return MediaSession.ConnectionResult.reject()
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
             val playerCommands = playerCommandsFor(PlaybackQueueTransport.availability.value)
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
@@ -719,6 +722,9 @@ class StreamingAudioService : MediaSessionService() {
         }
 
     }
+
+    private fun MediaSession.ControllerInfo.canControlPlayback(): Boolean =
+        MediaControlPolicy.canControlPlayback(uid, Process.myUid(), isTrusted)
 
     private fun playerCommandsFor(availability: QueueTransportAvailability): Player.Commands =
         MediaControlPolicy.withQueueNavigation(
@@ -846,7 +852,11 @@ class StreamingAudioService : MediaSessionService() {
         val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
         val playerCommands = playerCommandsFor(availability)
         session.connectedControllers.forEach { controller ->
-            session.setAvailableCommands(controller, sessionCommands, playerCommands)
+            if (controller.canControlPlayback()) {
+                session.setAvailableCommands(controller, sessionCommands, playerCommands)
+            } else {
+                session.setAvailableCommands(controller, SessionCommands.EMPTY, Player.Commands.EMPTY)
+            }
         }
     }
 

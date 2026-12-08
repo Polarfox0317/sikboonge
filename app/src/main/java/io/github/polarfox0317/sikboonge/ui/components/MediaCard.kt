@@ -73,7 +73,7 @@ internal fun MediaCard(
     ) {
         Column(
             Modifier.padding(AppDimens.itemSpacing),
-            verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+            verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing),
         ) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -84,14 +84,17 @@ internal fun MediaCard(
                     thumbnail(Modifier.size(AppDimens.mediaThumbnailSize).clip(artworkShape))
                     if (selected) SelectionBadge(Modifier.align(Alignment.TopStart))
                 }
-                Column(Modifier.weight(1f)) {
+                val supportingColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AppDimens.metadataSpacing)) {
                     Text(title, style = MaterialTheme.typography.titleMedium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(meta, style = MaterialTheme.typography.labelMedium,
-                        color = colors.onSurfaceVariant)
+                    if (meta.isNotBlank()) {
+                        Text(meta, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = supportingColor)
+                    }
                     if (tags.isNotEmpty()) {
                         Text(tags.joinToString(" ") { "#$it" }, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, color = colors.primary,
+                            overflow = TextOverflow.Ellipsis, color = supportingColor,
                             style = MaterialTheme.typography.labelMedium)
                     }
                 }

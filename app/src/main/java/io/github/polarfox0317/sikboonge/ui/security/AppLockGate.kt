@@ -1,9 +1,7 @@
 package io.github.polarfox0317.sikboonge.ui.security
 
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,13 +16,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -38,6 +33,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -107,28 +104,26 @@ internal fun AppLockGate(controller: AppLockController?, content: @Composable ()
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
+                            verticalArrangement = Arrangement.spacedBy(AppDimens.listItemSpacing),
                         ) {
-                            Box(
-                                Modifier.size(AppDimens.emptyStateShapeSize)
-                                    .background(MaterialTheme.colorScheme.secondaryContainer, MaterialShapes.Cookie9Sided.toShape()),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                // app choice: lock glyph sized to the empty-state shape
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_lock),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(48.dp),
-                                )
-                            }
-                            Text(
-                                "앱이 잠겨 있어요",
-                                style = MaterialTheme.typography.headlineSmall,
-                                textAlign = TextAlign.Center,
+                            Icon(
+                                painter = painterResource(R.drawable.ic_lock),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(40.dp),
                             )
                             Text(
-                                "기기에 등록된 지문·얼굴 또는 PIN·패턴·비밀번호로 잠금을 해제해 주세요.",
+                                "앱 잠금",
+                                style = MaterialTheme.typography.headlineSmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            Text(
+                                if (state.deviceSecure) {
+                                    "기기에 등록된 지문·얼굴 또는 PIN·패턴·비밀번호로 잠금을 해제해 주세요."
+                                } else {
+                                    "앱 잠금을 해제하려면 먼저 기기 화면 잠금을 설정해 주세요."
+                                },
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
@@ -141,30 +136,24 @@ internal fun AppLockGate(controller: AppLockController?, content: @Composable ()
                             verticalArrangement = Arrangement.spacedBy(AppDimens.itemSpacing),
                         ) {
                             Button(
-                                onClick = controller::unlock,
-                                enabled = !state.authenticating && state.deviceSecure,
+                                onClick = {
+                                    if (state.deviceSecure) controller.unlock() else controller.openSecuritySettings()
+                                },
+                                enabled = !state.authenticating,
                                 shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight),
                                 contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MediumContainerHeight),
                                 modifier = Modifier.fillMaxWidth()
                                     .heightIn(min = ButtonDefaults.MediumContainerHeight)
-                                    .testTag("appLockUnlock"),
+                                    .testTag(if (state.deviceSecure) "appLockUnlock" else "appLockDeviceSettings"),
                             ) {
                                 Text(
-                                    if (state.authenticating) "인증 중" else "잠금 해제",
+                                    when {
+                                        !state.deviceSecure -> "기기 잠금 설정"
+                                        state.authenticating -> "인증 중"
+                                        else -> "잠금 해제"
+                                    },
                                     style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight),
                                 )
-                            }
-                            if (!state.deviceSecure) {
-                                FilledTonalButton(
-                                    onClick = controller::openSecuritySettings,
-                                    shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight),
-                                    contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MediumContainerHeight),
-                                    modifier = Modifier.fillMaxWidth()
-                                        .heightIn(min = ButtonDefaults.MediumContainerHeight)
-                                        .testTag("appLockDeviceSettings"),
-                                ) {
-                                    Text("기기 잠금 설정", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
-                                }
                             }
                         }
                     }

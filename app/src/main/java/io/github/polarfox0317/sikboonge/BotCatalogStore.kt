@@ -24,7 +24,7 @@ internal class BotCatalogStore(context: Context, databaseName: String = DATABASE
         if (HELPERS[helperKey] === helper) { HELPERS.remove(helperKey); helper.close() }
     }
 
-    fun ensureLegacyMigrated(scopeId: String, legacy: BotPrivateStore, allowImport: Boolean = true) = synchronized(LOCK) {
+    fun ensureLegacyMigrated(scopeId: String, legacy: BotPrivateStore, allowImport: Boolean = true): Unit = synchronized(LOCK) {
         require(scopeId.isNotBlank())
         val db = helper.writableDatabase
         db.rawQuery("SELECT scope FROM migrations WHERE source=?", arrayOf("legacy_v3")).use { if (it.moveToFirst()) return }
@@ -46,11 +46,15 @@ internal class BotCatalogStore(context: Context, databaseName: String = DATABASE
         // Legacy encrypted preferences remain as the recovery source; no cleanup is performed.
     }
 
-    fun upsert(scopeId: String, video: BotVideo) = synchronized(LOCK) {
+    fun upsert(scopeId: String, video: BotVideo): Boolean = synchronized(LOCK) {
         require(scopeId.isNotBlank())
-        helper.writableDatabase.beginTransaction()
-        try { putRow(helper.writableDatabase, scopeId, video); helper.writableDatabase.setTransactionSuccessful() }
-        finally { helper.writableDatabase.endTransaction() }
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val accepted = putRow(db, scopeId, video)
+            db.setTransactionSuccessful()
+            accepted
+        } finally { db.endTransaction() }
     }
 
     fun upsertAll(scopeId: String, videos: List<BotVideo>) = synchronized(LOCK) {
@@ -116,13 +120,14 @@ internal class BotCatalogStore(context: Context, databaseName: String = DATABASE
         transform(existing).also { upsert(scopeId, it) }
     }
 
-    private fun putRow(db: SQLiteDatabase, scope: String, video: BotVideo) {
-        if (video.chatId <= 0 || video.messageId <= 0 || isDeletedLocked(db, scope, video.chatId, video.messageId)) return
+    private fun putRow(db: SQLiteDatabase, scope: String, video: BotVideo): Boolean {
+        if (video.chatId <= 0 || video.messageId <= 0 || isDeletedLocked(db, scope, video.chatId, video.messageId)) return false
         val values = android.content.ContentValues().apply {
             put("scope", scope); put("chat", video.chatId); put("message", video.messageId); put("date", video.date)
             put("payload", encode(scope, video.chatId, video.messageId, false, serialize(video)))
         }
-        db.insertWithOnConflict("videos", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("videos", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+        return true
     }
 
     private fun putTombstone(db: SQLiteDatabase, scope: String, key: BotMessageKey) {
@@ -132,7 +137,7 @@ internal class BotCatalogStore(context: Context, databaseName: String = DATABASE
             put("scope", scope); put("chat", key.chatId); put("message", key.messageId)
             put("payload", encode(scope, key.chatId, key.messageId, true, ByteArray(0)))
         }
-        db.insertWithOnConflict("tombstones", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("tombstones", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     private fun isDeletedLocked(db: SQLiteDatabase, scope: String, chat: Long, message: Long): Boolean =
