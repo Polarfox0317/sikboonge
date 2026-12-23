@@ -8,6 +8,75 @@ import org.junit.Test
 
 class BundledChangelogTest {
     @Test
+    fun build171SummarizesScrollingInOneLocalizedItem() {
+        for ((language, item) in listOf(
+            "ko-KR" to "봇 목록에서 발생하던 스크롤 관련 오류를 수정했어요.",
+            "en-US" to "Fixed scrolling issues in the bot inbox.",
+        )) {
+            val blocks = requireNotNull(bundledChangelog(171L, language))
+            assertEquals(5, blocks.size)
+            assertEquals(bundledChangelog(170L, language)!!.take(4), blocks.dropLast(1))
+            assertEquals(item, (blocks.last() as ReleaseNoteBlock.Item).text)
+        }
+        assertNotNull(pendingBundledChangelog(171L, 170L, true))
+        assertNull(pendingBundledChangelog(171L, 171L, true))
+    }
+
+    @Test
+    fun build170AddsInboxPositionToBugFixes() {
+        for ((language, item) in listOf(
+            "ko-KR" to "봇 목록 맨 위에서 새 영상을 받으면 위로 스크롤하지 않아도 바로 볼 수 있어요. 아래로 스크롤한 상태에서는 보던 위치를 유지해요.",
+            "en-US" to "New videos now appear immediately when you’re at the top of the bot inbox. If you’ve scrolled down, your place is preserved.",
+        )) {
+            val blocks = requireNotNull(bundledChangelog(170L, language))
+            assertEquals(bundledChangelog(169L, language), blocks.dropLast(1))
+            assertEquals(item, (blocks.last() as ReleaseNoteBlock.Item).text)
+        }
+        assertNotNull(pendingBundledChangelog(170L, 169L, true))
+        assertNull(pendingBundledChangelog(170L, 170L, true))
+    }
+
+    @Test
+    fun build169AddsLocalizedInboxFixAfterThumbnailNotes() {
+        for ((language, heading, item) in listOf(
+            Triple("ko-KR", "버그 수정", "앱을 새로 실행하면 봇 목록이 중간부터 표시되던 문제를 수정했어요."),
+            Triple("en-US", "Bug fixes", "Fixed an issue where the bot inbox opened partway down the list when you launched the app."),
+        )) {
+            val blocks = requireNotNull(bundledChangelog(169L, language))
+            assertEquals(bundledChangelog(168L, language), blocks.dropLast(2))
+            assertEquals(heading, (blocks[3] as ReleaseNoteBlock.Heading).text)
+            assertEquals(item, (blocks[4] as ReleaseNoteBlock.Item).text)
+        }
+        for (previous in 164L..168L) assertNotNull(pendingBundledChangelog(169L, previous, true))
+        assertNull(pendingBundledChangelog(169L, 169L, true))
+        assertNull(pendingBundledChangelog(169L, 0L, false))
+    }
+
+    @Test
+    fun build167ShowsApprovedThumbnailNotesOnceAfterUpgrade() {
+        for ((language, expected) in listOf(
+            "ko-KR" to listOf(
+                "썸네일 오류 개선",
+                "일부 영상의 썸네일이 정상적으로 표시되지 않는 문제를 개선했어요.",
+                "썸네일이 없는 영상은 재생하거나 저장할 때 영상에서 직접 썸네일을 생성해요.",
+            ),
+            "en-US" to listOf(
+                "Thumbnail improvements",
+                "Improved thumbnail loading for videos whose thumbnails were not displaying correctly.",
+                "Thumbnails are now generated directly from videos during playback or saving when no thumbnail is available.",
+            ),
+        )) {
+            val blocks = requireNotNull(bundledChangelog(167L, language))
+            assertEquals(3, blocks.size)
+            assertEquals(expected.first(), (blocks.first() as ReleaseNoteBlock.Heading).text)
+            assertEquals(expected.drop(1), blocks.drop(1).map { (it as ReleaseNoteBlock.Item).text })
+        }
+        for (previous in 164L..166L) assertNotNull(pendingBundledChangelog(167L, previous, true))
+        assertNull(pendingBundledChangelog(167L, 167L, true))
+        assertNull(pendingBundledChangelog(167L, 0L, false))
+    }
+
+    @Test
     fun build161ShowsTheApprovedPairOfLocalizedSecurityNotesOnce() {
         assertEquals(
             listOf("보안을 개선했어요."),

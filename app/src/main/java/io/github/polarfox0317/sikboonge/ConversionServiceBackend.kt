@@ -340,6 +340,7 @@ open class ConversionServiceBackend : Service() {
                 val (codec, duration) = AudioEngine.inspect(localInput)
                 AudioProbe(codec, duration, localInput.length())
             }
+            job.pinnedFileId?.let(BotRuntime::requestFramePreview)
             val format = AudioFormat.valueOf(job.request.getStringExtra("format") ?: "ORIGINAL")
             var plan = AudioEngine.plan(format, probe.codec)
             val safeStem = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(70).ifBlank { "오디오" }
@@ -396,7 +397,8 @@ open class ConversionServiceBackend : Service() {
             val artworkPath = inputUri?.let { uri -> AudioArtworkStore.captureVideoThumbnail(this, uri, input) }
                 ?: AudioArtworkStore.capture(
                     this,
-                    job.request.getStringExtra(AudioArtworkStore.EXTRA_ARTWORK_PATH),
+                    job.pinnedFileId?.let(BotRuntime::cachedFramePath)
+                        ?: job.request.getStringExtra(AudioArtworkStore.EXTRA_ARTWORK_PATH),
                     job.request.getStringExtra(AudioArtworkStore.EXTRA_ARTWORK_BASE64),
                 )
             val result = AudioResult(

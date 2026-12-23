@@ -33,6 +33,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import io.github.polarfox0317.sikboonge.BotUiState
+import io.github.polarfox0317.sikboonge.BotVideo
 import io.github.polarfox0317.sikboonge.BotVideoThumbnail
 import io.github.polarfox0317.sikboonge.R
 import io.github.polarfox0317.sikboonge.UserFacingErrors
@@ -78,6 +80,7 @@ import io.github.polarfox0317.sikboonge.ui.state.hasActiveSave
 import io.github.polarfox0317.sikboonge.ui.state.Destination
 import io.github.polarfox0317.sikboonge.ui.state.ListLayout
 import io.github.polarfox0317.sikboonge.ui.state.ListQuery
+import io.github.polarfox0317.sikboonge.ui.state.SortKey
 import io.github.polarfox0317.sikboonge.ui.theme.AppDimens
 import io.github.polarfox0317.sikboonge.ui.theme.WindowTier
 import kotlinx.coroutines.flow.collect
@@ -229,6 +232,23 @@ private fun BotPairingCard(bot: BotUiState, actions: AppActions, modifier: Modif
     )
 }
 
+private class InboxHead(var id: Long?)
+
+@Composable
+internal fun FollowInboxHead(grid: LazyGridState, query: ListQuery, rows: List<BotVideo>) {
+    val first = rows.firstOrNull()?.messageId
+    // Keep the previous head only while this inbox and query are on screen.
+    val previous = remember(grid, query) { InboxHead(first) }
+    SideEffect {
+        val old = previous.id
+        previous.id = first
+        // Override key-based anchoring before remeasurement only for prepends at the top.
+        if (old != null && first != old && query.sortKey == SortKey.Date && !query.ascending &&
+            !grid.isScrollInProgress && !grid.canScrollBackward && rows.any { it.messageId == old }
+        ) grid.requestScrollToItem(0)
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun BotInbox(
@@ -242,6 +262,8 @@ private fun BotInbox(
     onScrollJump: (toTop: Boolean) -> Unit,
 ) {
     val bot = state.bot
+    val visibleVideos = state.visibleBotVideos
+    FollowInboxHead(gridState, state.botQuery, visibleVideos)
     var loadRequestedForCount by rememberSaveable { mutableIntStateOf(-1) }
     LaunchedEffect(gridState, bot.catalogHasMore, bot.catalogLoading, bot.videos.size) {
         snapshotFlow { gridState.layoutInfo }.collect { layout ->
@@ -348,7 +370,7 @@ private fun BotInbox(
                     )
                 }
             }
-            if (bot.videos.isNotEmpty() && state.visibleBotVideos.isEmpty()) {
+            if (bot.videos.isNotEmpty() && visibleVideos.isEmpty()) {
                 item(key = "bot_no_results", span = { GridItemSpan(maxLineSpan) }) {
                     Column(
                         modifier = Modifier.fillMaxWidth().testTag("botNoResults"),
@@ -362,7 +384,7 @@ private fun BotInbox(
                     }
                 }
             }
-            items(state.visibleBotVideos, key = { it.messageId }) { video ->
+            items(visibleVideos, key = { it.messageId }) { video ->
             val available = bot.connected && !bot.busy && !video.needsForward
             val itemSaving = video.messageId in state.preparingBotSaveMessageIds ||
                 video.fileId in state.preparingBotSaveFileIds || video.hasActiveSave(state.downloads)
@@ -396,7 +418,7 @@ private fun BotInbox(
                         )
                     }
                     val itemMeta = formatBytes(video.bytes) + " · " + formatDuration(video.durationSeconds)
-                    val itemThumbnail: @Composable (Modifier) -> Unit = { BotVideoThumbnail(video, it) }
+                    val itemThumbnail: @Composable (Modifier) -> Unit = { BotVideoThumbnail(video, it, connected = bot.connected) }
                     Box(if (state.selectionMode) Modifier.testTag("botVideo_${video.messageId}") else Modifier) {
                     if (state.botLayout == ListLayout.Grid) {
                         MediaTile(

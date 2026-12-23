@@ -63,7 +63,10 @@ internal object BotVideoThumbnailData {
 
     fun cache(context: Context, messageId: Long, source: File): String? = runCatching {
         require(source.isFile && source.length() in 1..MAX_BYTES.toLong())
-        val bytes = source.readBytes()
+        cache(context, messageId, source.readBytes())
+    }.getOrNull()
+
+    fun cache(context: Context, messageId: Long, bytes: ByteArray): String? = runCatching {
         require(hasRenderableImage(bytes))
         val dir = File(context.filesDir, "telegram-bot/thumbnails")
         check(dir.mkdirs() || dir.isDirectory)
@@ -143,14 +146,21 @@ internal object BotThumbnailPathPolicy {
 }
 
 @Composable
-fun BotVideoThumbnail(video: BotVideo, modifier: Modifier = Modifier) {
+fun BotVideoThumbnail(video: BotVideo, modifier: Modifier = Modifier, connected: Boolean = false) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val bitmap by produceState<Bitmap?>(null, video.thumbnailPath, video.thumbnailBase64) {
+    val bitmap by produceState<Bitmap?>(null, video.chatId, video.messageId, video.remoteFileId,
+        video.thumbnailPath, video.thumbnailBase64, connected) {
+        var needsFull = false
         value = withContext(Dispatchers.IO) {
             val full = BotVideoThumbnailData.decodeFile(context, video.thumbnailPath)
             val fullBitmap = full?.let(BotVideoThumbnailData::decodeSampled)
+            needsFull = fullBitmap == null
             fullBitmap ?: BotVideoThumbnailData.decodeMini(video.thumbnailBase64)
                 ?.let(BotVideoThumbnailData::decodeSampled)
+        }
+        if (connected && needsFull) {
+            kotlinx.coroutines.delay(350L)
+            BotRuntime.requestVisibleThumbnail(video)
         }
     }
     Box(modifier.clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {

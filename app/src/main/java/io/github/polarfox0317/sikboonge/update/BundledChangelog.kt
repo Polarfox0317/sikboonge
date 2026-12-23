@@ -81,8 +81,48 @@ internal fun bundledChangelog(
             releaseUrl = null,
         ).blocks
     }
+    167L, 168L, 169L, 170L, 171L -> parseReleaseNotes(
+        body = when (versionCode) {
+            171L -> CHANGELOG_1_2_2_FINAL
+            170L -> CHANGELOG_1_2_2_INBOX
+            169L -> CHANGELOG_1_2_2_SCROLL
+            else -> CHANGELOG_1_2_2
+        },
+        preferredLanguage = preferredLanguage,
+        releaseTitle = "싴붕이 1.2.2",
+        version = "1.2.2",
+        releaseUrl = null,
+    ).blocks
     else -> null
 }
+
+private val CHANGELOG_1_2_2 = """
+    ## 한국어
+
+    ### 썸네일 오류 개선
+
+    - 일부 영상의 썸네일이 정상적으로 표시되지 않는 문제를 개선했어요.
+    - 썸네일이 없는 영상은 재생하거나 저장할 때 영상에서 직접 썸네일을 생성해요.
+
+    ## English
+
+    ### Thumbnail improvements
+
+    - Improved thumbnail loading for videos whose thumbnails were not displaying correctly.
+    - Thumbnails are now generated directly from videos during playback or saving when no thumbnail is available.
+""".trimIndent()
+
+private val CHANGELOG_1_2_2_SCROLL = CHANGELOG_1_2_2
+    .replace("## English", "### 버그 수정\n\n- 앱을 새로 실행하면 봇 목록이 중간부터 표시되던 문제를 수정했어요.\n\n## English") +
+    "\n\n### Bug fixes\n\n- Fixed an issue where the bot inbox opened partway down the list when you launched the app."
+
+private val CHANGELOG_1_2_2_INBOX = CHANGELOG_1_2_2_SCROLL
+    .replace("\n\n## English", "\n- 봇 목록 맨 위에서 새 영상을 받으면 위로 스크롤하지 않아도 바로 볼 수 있어요. 아래로 스크롤한 상태에서는 보던 위치를 유지해요.\n\n## English") +
+    "\n- New videos now appear immediately when you’re at the top of the bot inbox. If you’ve scrolled down, your place is preserved."
+
+private val CHANGELOG_1_2_2_FINAL = CHANGELOG_1_2_2
+    .replace("## English", "### 버그 수정\n\n- 봇 목록에서 발생하던 스크롤 관련 오류를 수정했어요.\n\n## English") +
+    "\n\n### Bug fixes\n\n- Fixed scrolling issues in the bot inbox."
 
 private val CHANGELOG_1_2_0A = """
     # 싴붕이 1.2.0a

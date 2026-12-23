@@ -84,6 +84,33 @@ class BotInboxRecoveryPolicyTest {
         assertFalse(isCurrent(requestId = 12L, generation = 9L, ownerIsCurrent = false))
     }
 
+    @Test fun startupUsesNewestCatalogPageFromTheFirstEmission() {
+        val rows = (63L downTo 1L).map(::video)
+        val startup = BotInboxRecoveryPolicy.startupRows("paired", emptySet(), 100,
+            catalog = { scope, limit ->
+                assertEquals("paired", scope)
+                assertEquals(100, limit)
+                rows
+            },
+            legacy = { error("must not display the old 44 rows") },
+        )
+        assertEquals(rows.map { it.messageId }, startup.map { it.messageId })
+        assertTrue(startup.all { it.thumbnailFileId == 0 })
+        assertEquals(startup, BotInboxRecoveryPolicy.connectingState(BotUiState(), true, startup).videos)
+    }
+
+    @Test fun emptyCatalogDoesNotReviveOldRows() {
+        val rows = BotInboxRecoveryPolicy.startupRows("paired", emptySet(), 100,
+            catalog = { _, _ -> emptyList() }, legacy = { listOf(video(1L)) })
+        assertTrue(rows.isEmpty())
+    }
+
+    @Test fun legacyStartupWithoutScopeStillFiltersDeletedRows() {
+        val rows = BotInboxRecoveryPolicy.startupRows(null, setOf(BotMessageKey(7001L, 2L)), 100,
+            catalog = { _, _ -> error("missing scope") }, legacy = { listOf(video(1L), video(2L)) })
+        assertEquals(listOf(1L), rows.map { it.messageId })
+    }
+
     private fun video(messageId: Long) = BotVideo(
         fileId = 17,
         chatId = 7001L,

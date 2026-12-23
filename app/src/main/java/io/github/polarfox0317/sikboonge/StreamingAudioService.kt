@@ -583,6 +583,14 @@ class StreamingAudioService : MediaSessionService() {
         if (activePlayer == null) return
         val previous = StreamPlayback.state.value
         if (!ownsPublishedSource(previous)) return
+        if (botAccess === BotRuntime && currentArtworkPath.isNullOrBlank()) {
+            leasedBotFileId?.let { fileId ->
+                BotRuntime.cachedFramePath(fileId)?.let { path ->
+                    currentArtworkPath = path
+                    switchArtworkSource("bot:$fileId")
+                }
+            }
+        }
         val duration = activePlayer.duration.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
         val position = when {
             !appliedStartPositionMs && pendingStartPositionMs != C.TIME_UNSET -> pendingStartPositionMs
@@ -679,6 +687,7 @@ class StreamingAudioService : MediaSessionService() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (!ownsPublishedSource(StreamPlayback.state.value)) return
+            if (isPlaying && botAccess === BotRuntime) leasedBotFileId?.let(BotRuntime::requestFramePreview)
             player?.let { activePlayer ->
                 publishPlayerState(activePlayer)
                 if (isPlaying || activePlayer.playbackState == Player.STATE_BUFFERING) schedulePositionTicker()

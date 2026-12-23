@@ -119,7 +119,33 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     private val rangeLocks = ConcurrentHashMap<Int, Any>()
     private val playbackLeases = mutableMapOf<Int, Int>()
     private val saveLeases = mutableSetOf<Int>()
-    private val thumbnailDownloads = mutableSetOf<Int>()
+    private val frameWorker = Executors.newSingleThreadExecutor { task ->
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "bot-frame-preview")
+    }
+    private class FrameCapture(val generation: Long) {
+        val ranges = FrameRanges()
+        @Volatile var target: BotVideo? = null
+        var running = false
+        var finished = false
+    }
+    private val frameCaptures = mutableMapOf<Int, FrameCapture>()
+    private val thumbnailDownloads = ThumbnailRecovery { delay, task ->
+        authScheduler.schedule({ io.execute { task() } }, delay, TimeUnit.MILLISECONDS)
+    }
+    private val thumbnailRefresh = ThumbnailRefreshQueue()
+    private var visibleBatch: Any? = null
+    private val interruptedThumbnails = mutableSetOf<Int>()
+
+    private fun resetThumbnailRequests(disconnected: Boolean = false) {
+        if (disconnected) interruptedThumbnails.addAll(thumbnailDownloads.pendingIds())
+        else interruptedThumbnails.clear()
+        thumbnailDownloads.clear()
+        thumbnailRefresh.clear()
+        visibleBatch = null
+    }
     private val transferErrors = mutableMapOf<Int, String>()
     private var inboxRefreshInFlight = false
     private var reconnectInFlight = false
@@ -292,6 +318,16 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         }
     }
 
+    private fun startupRows(
+        store: BotPrivateStore,
+        tombstones: Set<BotMessageKey>,
+        scope: String? = scopeId(store.botUserId, store.pairedUserId, store.pairedChatId),
+    ): List<BotVideo> = BotInboxRecoveryPolicy.startupRows(
+        scope, tombstones, INITIAL_CATALOG_PAGE,
+        catalog = { id, limit -> store.catalogPageWithMore(id, 0, limit).first },
+        legacy = { store.videos },
+    )
+
     /** Publish the encrypted inbox before credential migration or TDLib startup can take time. */
     private fun publishPersistedInboxSnapshot(context: Context) {
         val restored = runCatching {
@@ -303,7 +339,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 store.botUserId,
                 store.botTokenFingerprint,
                 tombstones,
-                BotInboxRecoveryPolicy.restoreRows(store.videos, tombstones, INITIAL_CATALOG_PAGE),
+                startupRows(store, tombstones),
             )
         }.getOrNull() ?: return
         val hasPairing = restored.pairedUserId > 0L && restored.pairedChatId > 0L
@@ -335,7 +371,7 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 store.botUserId,
                 store.botTokenFingerprint,
                 tombstones,
-                BotInboxRecoveryPolicy.restoreRows(store.videos, tombstones, INITIAL_CATALOG_PAGE),
+                startupRows(store, tombstones),
             )
         }.getOrNull()
         val snapshot = synchronized(lock) {
@@ -435,19 +471,13 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             legacyCatalogImportAllowed = accountMatchesStoredCatalog
             val restoredTombstones = if (accountMatchesStoredCatalog) stateStore.deletedMessageKeys else emptySet()
             val restoredBotUserId = stateStore.botUserId.takeIf { accountMatchesStoredCatalog } ?: 0L
-            val persistedVideos = if (accountMatchesStoredCatalog) {
-                BotInboxRecoveryPolicy.restoreRows(stateStore.videos, restoredTombstones, INITIAL_CATALOG_PAGE)
+            val restoredVideos = if (accountMatchesStoredCatalog) {
+                val scope = scopeId(
+                    restoredBotUserId.takeIf { it > 0L } ?: value.token.substringBefore(':').toLongOrNull(),
+                    stateStore.pairedUserId, stateStore.pairedChatId,
+                )
+                startupRows(stateStore, restoredTombstones, scope)
             } else emptyList()
-            val sameAccountCachedVideos = synchronized(lock) {
-                if (credentials == value && pairedChatId > 0L && pairedChatId == stateStore.pairedChatId) {
-                    videos.values.toList()
-                } else {
-                    emptyList()
-                }
-            }
-            val restoredVideos = persistedVideos.ifEmpty {
-                BotInboxRecoveryPolicy.restoreRows(sameAccountCachedVideos, restoredTombstones, INITIAL_CATALOG_PAGE)
-            }
             setupComplete = accountMatchesStoredCatalog && stateStore.pairedUserId > 0L && stateStore.pairedChatId > 0L
             val dataRoot = ownRoot(context)
             File(dataRoot, "tdlib").mkdirs()
@@ -476,7 +506,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 }
                 restoredVideoMessages.clear()
                 files.clear()
-                thumbnailDownloads.clear()
+                frameCaptures.clear()
+                resetThumbnailRequests()
                 protectedSharedFiles.clear()
                 deleteAfterLease.clear()
                 chatTypes.clear()
@@ -594,8 +625,20 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 }
                 if (isConnectionReady) {
                     if (ready) publish { copy(connected = true, busy = false, needsReconnect = false, status = "봇 연결됨") }
+                    if (ready && interruptedThumbnails.isNotEmpty()) {
+                        val interrupted = interruptedThumbnails.toList()
+                        interruptedThumbnails.clear()
+                        for (id in interrupted) {
+                            val file = synchronized(lock) { files[id] } ?: continue
+                            val row = videosReferencingThumbnail(id).firstOrNull {
+                                it.chatId == pairedChatId && !isMessageBlocked(it.chatId, it.messageId)
+                            } ?: continue
+                            startThumbnailDownload(context, row, file)
+                        }
+                    }
                     if (recovered && ready) appContext?.let(::requestPairedChatSnapshot)
                 } else if (ready) {
+                    resetThumbnailRequests(disconnected = true)
                     cancelInboxRefresh()
                     publish { copy(connected = false, status = "Telegram 연결을 다시 시도하는 중") }
                 }
@@ -640,11 +683,15 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                         }
                     }
                     lock.notifyAll()
-                    if (value.file.local.isDownloadingCompleted) thumbnailDownloads.remove(value.file.id)
+                    if (value.file.local.isDownloadingCompleted) {
+                        interruptedThumbnails.remove(value.file.id)
+                        thumbnailDownloads.complete(value.file.id)
+                    }
                     if (value.file.local.isDownloadingCompleted && value.file.local.path.isNotBlank()) {
                         BotThumbnailPolicy.rowsForCompletedFile(videos.values.toList(), value.file.id)
                     } else emptyList()
                 }
+                observeFrameBytes(value.file)
                 thumbnailVideos.forEach { cacheCompletedThumbnail(appContext, it, value.file) }
             }
             is TdApi.Error -> publish {
@@ -1331,16 +1378,53 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
     }
 
     /** Refresh metadata only for already indexed rows; never scans chat history or downloads media. */
+    /** Called only for composed inbox items whose full preview could not be decoded. */
+    internal fun requestVisibleThumbnail(video: BotVideo) {
+        val generation = clientGeneration
+        io.execute {
+            if (generation != clientGeneration || !ready || video.chatId != pairedChatId) return@execute
+            val current = synchronized(lock) { videos[video.messageId] } ?: return@execute
+            if (current.chatId != video.chatId || current.remoteFileId != video.remoteFileId ||
+                current.thumbnailPath != video.thumbnailPath || thumbnailDownloads.active(current.thumbnailFileId) ||
+                isMessageBlocked(current.chatId, current.messageId)) return@execute
+            thumbnailRefresh.offer(video.messageId, android.os.SystemClock.elapsedRealtime())
+            drainVisibleThumbnails()
+        }
+    }
+
+    private fun drainVisibleThumbnails() {
+        if (visibleBatch != null || !ready) return
+        val owner = client ?: return
+        val context = appContext ?: return
+        val ids = thumbnailRefresh.take(METADATA_REFRESH_CONCURRENCY)
+        if (ids.isEmpty()) return
+        val batch = Any()
+        visibleBatch = batch
+        fun finish() {
+            if (visibleBatch !== batch) return
+            visibleBatch = null
+            drainVisibleThumbnails()
+        }
+        authScheduler.schedule({ io.execute { finish() } }, 30L, TimeUnit.SECONDS)
+        requestIndexedMessageMetadata(context, owner, pairedChatId, visibleIds = ids) { _, _ -> finish() }
+    }
+
     private fun requestIndexedMessageMetadata(
         context: Context,
         owner: Client,
         chatId: Long,
         forceRefresh: Boolean = false,
+        visibleIds: List<Long>? = null,
         onComplete: ((successful: Int, total: Int) -> Unit)? = null,
     ) {
         if (!ready || client !== owner || pairedChatId != chatId) return
         val indexed = synchronized(lock) {
-            val rows = BotInboxDeletionPolicy.refreshRows(
+            val rows = visibleIds?.mapNotNull { id ->
+                videos[id]?.takeIf {
+                    it.chatId == chatId && !isMessageBlockedLocked(BotMessageKey(chatId, id)) &&
+                        !thumbnailDownloads.active(it.thumbnailFileId)
+                }
+            } ?: BotInboxDeletionPolicy.refreshRows(
                 videos.values.sortedWith(compareByDescending<BotVideo> { it.date }.thenByDescending { it.messageId }),
                 chatId, tombstonedMessages + pendingDeletions.flatten(), METADATA_REFRESH_LIMIT,
             )
@@ -1348,6 +1432,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                 BotVideoThumbnailData.hasRenderableCache(context, it.thumbnailPath)
             })
         }
+        val now = android.os.SystemClock.elapsedRealtime()
+        indexed.forEach { thumbnailRefresh.queried(it.messageId, now) }
         if (indexed.isEmpty()) {
             onComplete?.invoke(0, 0)
             return
@@ -1372,7 +1458,9 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
                             successful.incrementAndGet()
                             if (synchronized(lock) {
                                     val key = BotMessageKey(chatId, video.messageId)
-                                    videos[video.messageId] == null || isMessageBlockedLocked(key)
+                                    val current = videos[video.messageId]
+                                    current == null || current.chatId != video.chatId ||
+                                        current.remoteFileId != video.remoteFileId || isMessageBlockedLocked(key)
                                 }) return@execute
                             onNewMessage(context, message, "저장된 미리보기 정보 확인", metadataRefresh = true)
                         } finally {
@@ -1894,14 +1982,99 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
         return file
     }
 
+    // The bot executor owns the capture's mutable state. The media loader never waits for it.
+    internal fun requestFramePreview(fileId: Int) {
+        val capture = synchronized(lock) { frameCaptures[fileId] } ?: return
+        io.execute {
+            if (!ready || capture.generation != clientGeneration || capture.finished || capture.target != null) return@execute
+            val (video, file) = synchronized(lock) {
+                if (frameCaptures[fileId] !== capture) return@execute
+                val row = videos.values.asSequence().filter {
+                    it.fileId == fileId && it.chatId == pairedChatId && it.messageId in restoredVideoMessages &&
+                        it.needsFramePreview() && !isMessageBlockedLocked(BotMessageKey(it.chatId, it.messageId))
+                }.minByOrNull { if (it.thumbnailPath == null) 0 else 1 } ?: return@execute
+                row to files[fileId]
+            }
+            capture.target = video
+            if (file != null) observeFrameBytes(file)
+        }
+    }
+
+    private fun observeFrameBytes(file: TdApi.File) {
+        val capture = synchronized(lock) { frameCaptures[file.id] } ?: return
+        if (capture.finished || capture.generation != clientGeneration) return
+        val local = file.local
+        val size = if (local.isDownloadingCompleted) local.downloadedSize.takeIf { it > 0 } ?: file.size else file.size
+        capture.ranges.observe(local.path, size, local.downloadOffset, local.downloadedPrefixSize, local.isDownloadingCompleted)
+        startFrameIfReady(capture)
+    }
+
+    private fun startFrameIfReady(capture: FrameCapture) {
+        val app = appContext ?: return
+        val video = capture.target ?: return
+        if (capture.running || capture.finished || capture.generation != clientGeneration) return
+        val (path, window) = capture.ranges.next() ?: return
+        capture.running = true
+        frameWorker.execute {
+            val cached = BotVideoThumbnailData.hasRenderableCache(app, video.thumbnailPath)
+            val bytes = if (cached || capture.generation != clientGeneration ||
+                synchronized(lock) { frameCaptures[video.fileId] !== capture }) null
+                else BotFramePreview.jpeg(File(ownRoot(app), "files"), path, window)
+            io.execute done@{
+                capture.running = false
+                if (!ready || capture.generation != clientGeneration) return@done
+                if (bytes != null) publishFrame(app, video, bytes)
+                capture.finished = cached || bytes != null
+                if (!capture.finished && synchronized(lock) { frameCaptures[video.fileId] === capture }) {
+                    startFrameIfReady(capture)
+                }
+            }
+        }
+    }
+
+    private fun publishFrame(app: Context, video: BotVideo, bytes: ByteArray) {
+        val scope = catalogScopeId() ?: return
+        val path = BotVideoThumbnailData.cache(app, video.messageId, bytes) ?: return
+        val updated = synchronized(lock) {
+            videos[video.messageId]?.takeIf {
+                it.chatId == pairedChatId && it.chatId == video.chatId &&
+                    it.fileId == video.fileId && it.remoteFileId == video.remoteFileId &&
+                    it.thumbnailPath == video.thumbnailPath && it.needsFramePreview() &&
+                    !isMessageBlockedLocked(BotMessageKey(it.chatId, it.messageId))
+            }?.copy(thumbnailPath = path)?.takeIf { candidate ->
+                runCatching {
+                    BotPrivateStore(app).upsertCatalogVideo(scope, candidate, legacyCatalogImportAllowed)
+                }.getOrDefault(false)
+            }?.also { videos[it.messageId] = it }
+        }
+        if (updated == null) {
+            deleteThumbnailCache(path)
+            return
+        }
+        publish { copy(videos = synchronized(lock) { BotRuntime.videos.values.toList() }) }
+        video.thumbnailPath?.let(::deleteThumbnailCache)
+    }
+
+    internal fun cachedFramePath(fileId: Int): String? = synchronized(lock) {
+        val row = frameCaptures[fileId]?.target ?: return@synchronized null
+        videos[row.messageId]?.takeIf { it.fileId == fileId && it.chatId == pairedChatId &&
+            it.remoteFileId == row.remoteFileId }?.thumbnailPath
+    }
+
     override fun beginPlayback(fileId: Int) {
-        synchronized(lock) { playbackLeases[fileId] = (playbackLeases[fileId] ?: 0) + 1 }
+        synchronized(lock) {
+            playbackLeases[fileId] = (playbackLeases[fileId] ?: 0) + 1
+            frameCaptures.getOrPut(fileId) { FrameCapture(clientGeneration) }
+        }
     }
 
     override fun endPlayback(fileId: Int) {
         val delete = synchronized(lock) {
             val remaining = ((playbackLeases[fileId] ?: 1) - 1).coerceAtLeast(0)
-            if (remaining == 0) playbackLeases.remove(fileId) else playbackLeases[fileId] = remaining
+            if (remaining == 0) {
+                playbackLeases.remove(fileId)
+                frameCaptures.remove(fileId)
+            } else playbackLeases[fileId] = remaining
             shouldDeleteReleasedFileLocked(fileId)
         }
         if (delete) deleteLocalFile(fileId)
@@ -2138,24 +2311,37 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             if (!ready || current?.chatId != video.chatId || current.thumbnailFileId != thumbnail.id ||
                 isMessageBlockedLocked(BotMessageKey(video.chatId, video.messageId))) return
             files[thumbnail.id] = thumbnail
-            if (!thumbnailDownloads.add(thumbnail.id)) return
             activeClient
         }
+        val id = thumbnail.id
         if (thumbnail.local.isDownloadingCompleted && thumbnail.local.path.isNotBlank()) {
-            synchronized(lock) { thumbnailDownloads.remove(thumbnail.id) }
-            cacheCompletedThumbnail(context, video, thumbnail)
+            thumbnailDownloads.complete(id)
+            videosReferencingThumbnail(id).forEach { cacheCompletedThumbnail(context, it, thumbnail) }
             return
         }
-        sendOwned(owner, TdApi.DownloadFile(thumbnail.id, 1, 0L, BotVideoThumbnailData.MAX_BYTES.toLong(), false)) { result ->
-            if (result is TdApi.Error) synchronized(lock) { thumbnailDownloads.remove(thumbnail.id) }
-            if (result is TdApi.File && result.local.isDownloadingCompleted) {
-                io.execute {
-                    if (client === owner && !isMessageBlocked(video.chatId, video.messageId)) {
-                        synchronized(lock) { thumbnailDownloads.remove(thumbnail.id); files[result.id] = result }
-                        videosReferencingThumbnail(result.id).forEach { cacheCompletedThumbnail(context, it, result) }
+        val generation = clientGeneration
+        thumbnailDownloads.request(id) { failed ->
+            if (generation != clientGeneration || owner !== client || !ready ||
+                videosReferencingThumbnail(id).none {
+                    it.chatId == pairedChatId && !isMessageBlocked(it.chatId, it.messageId) &&
+                        !BotVideoThumbnailData.hasRenderableCache(context, it.thumbnailPath)
+                }) return@request false
+            try {
+                sendOwned(owner, TdApi.DownloadFile(id, 1, 0L, BotVideoThumbnailData.MAX_BYTES.toLong(), false)) { result ->
+                    io.execute {
+                        if (owner !== client || generation != clientGeneration || !ready) return@execute
+                        if (result !is TdApi.File || result.id != id) {
+                            failed()
+                        } else if (result.local.isDownloadingCompleted) {
+                            thumbnailDownloads.complete(id)
+                            synchronized(lock) { files[id] = result }
+                            videosReferencingThumbnail(id).forEach { cacheCompletedThumbnail(context, it, result) }
+                        }
+                        // An incomplete File acknowledges the request. UpdateFile delivers completion.
                     }
                 }
-            }
+            } catch (_: Exception) { failed() }
+            true
         }
     }
 
@@ -2357,7 +2543,8 @@ object BotRuntime : TdlibFileAccess, BotSavedFileAccess {
             inboxRefreshTimeout = null
             videos.clear(); restoredVideoMessages.clear(); tombstonedMessages.clear(); pendingDeletions.clear()
             protectedSharedFiles.clear(); deleteAfterLease.clear(); files.clear(); chatTypes.clear(); activeRange.clear()
-            playbackLeases.clear(); saveLeases.clear(); thumbnailDownloads.clear(); transferErrors.clear()
+            frameCaptures.clear()
+            playbackLeases.clear(); saveLeases.clear(); resetThumbnailRequests(); transferErrors.clear()
             pendingReconnectContext = null
             reconnectInFlight = false
             reconnectRequestGeneration++

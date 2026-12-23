@@ -5,6 +5,18 @@ internal object BotInboxRecoveryPolicy {
     fun initialStateLoaded(state: BotUiState): BotUiState =
         if (state.initialStateLoaded) state else state.copy(initialStateLoaded = true)
 
+    /** A migrated catalog may deliberately be empty. Never refill it from the old snapshot. */
+    fun startupRows(
+        scope: String?,
+        tombstones: Set<BotMessageKey>,
+        limit: Int,
+        catalog: (String, Int) -> List<BotVideo>,
+        legacy: () -> List<BotVideo>,
+    ): List<BotVideo> {
+        if (scope == null) return restoreRows(legacy(), tombstones, limit)
+        return restoreRows(catalog(scope, limit), tombstones, limit)
+    }
+
     fun restoreRows(
         rows: List<BotVideo>,
         tombstones: Set<BotMessageKey>,
